@@ -9,6 +9,12 @@ products, documents, stock quantities, or prices in Evotor.
 """
 
 import csv
+import errno
+import http.client
+import json
+import socket
+import ssl
+import time
 import hmac
 import hashlib
 import secrets
@@ -68,6 +74,38 @@ def _authorize():
     return None
 
 
+class _NoEvotorRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_evotor_opener = urllib.request.build_opener(_NoEvotorRedirects())
+_EVOTOR_TIMEOUT = 12
+_EVOTOR_RETRY_DELAY = 0.25
+_EVOTOR_RETRY_STATUS = {408, 500, 502, 503, 504}
+_EVOTOR_TRANSIENT_ERRNOS = {
+    errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET,
+    errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EPIPE,
+}
+
+
+def _network_failure(exc, phase):
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, socket.gaierror):
+        return "dns", reason.errno == socket.EAI_AGAIN
+    if isinstance(reason, ssl.SSLError):
+        return "tls", isinstance(reason, ssl.SSLEOFError)
+    if isinstance(reason, TimeoutError) or getattr(reason, "errno", None) == errno.ETIMEDOUT:
+        return phase + "_timeout", True
+    if isinstance(reason, (http.client.RemoteDisconnected, http.client.IncompleteRead)):
+        return "http_disconnect", True
+    if isinstance(reason, http.client.HTTPException):
+        return "http_protocol", False
+    if isinstance(reason, ConnectionError) or getattr(reason, "errno", None) in _EVOTOR_TRANSIENT_ERRNOS:
+        return "tcp", True
+    return "network", False
+
+
 def _get(path, cursor=None):
     params = urllib.parse.urlencode({"cursor": cursor}) if cursor else ""
     url = API_BASE + path + ("?" + params if params else "")
@@ -76,17 +114,42 @@ def _get(path, cursor=None):
         "Accept": ACCEPT,
         "User-Agent": "NexusStock-ReadOnly/0.3",
     })
-    try:
-        with urllib.request.urlopen(req, timeout=25) as response:
-            import json
-            result = json.load(response)
-    except urllib.error.HTTPError as exc:
-        raise UpstreamError("evotor_http_error", exc.code) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpstreamError("evotor_network_error") from exc
-    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
-        raise UpstreamError("unexpected_evotor_response")
-    return result
+    operation = "stores" if path == "/stores" else "products"
+    for attempt in (1, 2):
+        started = time.monotonic()
+        # Opening covers DNS, TCP, TLS and waiting for HTTP response headers.
+        phase = "open"
+        status = None
+        try:
+            with _evotor_opener.open(req, timeout=_EVOTOR_TIMEOUT) as response:
+                phase = "read"
+                status = response.status
+                result = json.load(response)
+            if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+                raise ValueError
+            return result
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            category, retryable = "http_status", status in _EVOTOR_RETRY_STATUS
+            error = UpstreamError("evotor_http_error", status)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            category, retryable = _network_failure(exc, phase)
+            error = UpstreamError("evotor_network_error")
+        except ValueError:
+            category, retryable = "invalid_response", False
+            error = UpstreamError("unexpected_evotor_response")
+
+        retry = retryable and attempt == 1
+        # Log only fixed labels, counters, status codes, and elapsed time.
+        app.logger.warning(
+            "evotor_get operation=%s category=%s phase=%s status=%s attempt=%d retry=%s elapsed_ms=%d",
+            operation, category, phase, status, attempt, retry,
+            int((time.monotonic() - started) * 1000),
+        )
+        if not retry:
+            raise error from None
+        time.sleep(_EVOTOR_RETRY_DELAY)
 
 
 def _pages(path, start_cursor=None, max_pages=100):

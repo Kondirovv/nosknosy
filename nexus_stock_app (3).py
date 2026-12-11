@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from decimal import Decimal, InvalidOperation
-from flask import Flask, Response, jsonify, request, stream_with_context, redirect, render_template_string, session, url_for
+from flask import Flask, Response, jsonify, request, redirect, render_template_string, session, url_for
 
 app = Flask(__name__)
 # The session cookie contains only a signed login flag, never an Evotor token.
@@ -245,9 +245,12 @@ def stores():
     return _safe_run(read)
 
 
+def _catalog_pages():
+    return _pages(_product_path(), max_pages=100)
+
+
 def _analyze_catalog():
     """Read the full catalogue; keep only summary and small issue samples in memory."""
-    path = _product_path()
     count = pages = missing_cost = zero_cost = negative_stock = 0
     zero_sale_price = below_cost = both = missing_code = missing_name = 0
     unknown_quantity = 0
@@ -255,7 +258,7 @@ def _analyze_catalog():
     negative_examples = []
     zero_cost_examples = []
     names = Counter()
-    for page in _pages(path, max_pages=100):
+    for page in _catalog_pages():
         pages += 1
         for item in page["items"]:
             count += 1
@@ -329,40 +332,49 @@ def catalog_summary():
 
 @app.get("/api/catalog/export.csv")
 def catalog_export():
-    """Stream a read-only CSV snapshot to the authenticated client.
-
-    The CSV is not stored on Render (free filesystems may be ephemeral).
-    """
+    """Build a verified CSV before sending an attachment to the client."""
     denied = _authorize()
     if denied is not None:
         return denied
+
+    expected = request.args.get("expected_count")
+    if expected is not None:
+        if len(expected) > 10 or not expected.isascii() or not expected.isdecimal():
+            return _response({"error": "invalid_expected_count"}, 400)
+        expected = int(expected)
+
+    text_columns = ("id", "name", "code", "article_number", "type", "measure_name")
+    number_columns = ("price", "cost_price", "quantity")
+    count = 0
     try:
-        path = _product_path()
+        with io.StringIO(newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(text_columns + number_columns)
+            for page in _catalog_pages():
+                for item in page["items"]:
+                    if not isinstance(item, dict):
+                        return _response({"error": "invalid_upstream_data"}, 502)
+                    writer.writerow(
+                        [_safe_text(item.get(key)) for key in text_columns]
+                        + [item.get(key) for key in number_columns]
+                    )
+                    count += 1
+            if expected is not None and count != expected:
+                return _response({
+                    "error": "catalog_count_mismatch",
+                    "expected_count": expected,
+                    "actual_count": count,
+                    "message": "Каталог изменился. Обновите панель и повторите выгрузку.",
+                }, 409)
+            csv_bytes = output.getvalue().encode("utf-8-sig")
     except UpstreamError as exc:
         return _response({"error": exc.kind, "upstream_status": exc.status}, 502)
-    columns = ("id", "name", "code", "article_number", "type", "measure_name", "price", "cost_price", "quantity")
+    except (KeyError, TypeError, ValueError):
+        return _response({"error": "invalid_upstream_data"}, 502)
 
-    def output():
-        yield "\ufeff"  # Excel-friendly UTF-8 BOM.
-        buff = io.StringIO()
-        writer = csv.writer(buff)
-        writer.writerow(columns)
-        yield buff.getvalue()
-        for page in _pages(path, max_pages=100):
-            for item in page["items"]:
-                buff = io.StringIO()
-                writer = csv.writer(buff)
-                writer.writerow([
-                    _safe_text(item.get(col)) if col in {"id", "name", "code", "article_number", "type", "measure_name"}
-                    else ("" if item.get(col) is None else item.get(col))
-                    for col in columns
-                ])
-                yield buff.getvalue()
-
-    response = Response(stream_with_context(output()), mimetype="text/csv; charset=utf-8")
+    response = Response(csv_bytes, content_type="text/csv; charset=utf-8")
     response.headers["Content-Disposition"] = 'attachment; filename="nexus_stock_evotor.csv"'
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Catalog-Row-Count"] = str(count)
     return response
 
 
@@ -398,7 +410,7 @@ h1{font-size:clamp(25px,4vw,38px);line-height:1.16;margin:5px 0}h2{font-size:19p
 {% else %}
 <main class="shell">
 <div class="top"><div><div class="eyebrow">Складская аналитика</div><h1>Обзор каталога</h1><p>{% if data %}Данные получены из облака Эвотор · {{ checked_at }} МСК · {{ data.pages_loaded }} стр.{% else %}Обновление данных не удалось · {{ checked_at }} МСК{% endif %}</p></div>
-<div class="actions"><a class="btn alt" href="{{ url_for('dashboard') }}">↻ Обновить</a><a class="btn" href="{{ url_for('catalog_export') }}">↓ Скачать CSV</a><form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
+<div class="actions"><a class="btn alt" href="{{ url_for('dashboard') }}">↻ Обновить</a><a class="btn" href="{{ url_for('catalog_export', expected_count=data.total_products if data else none) }}">↓ Скачать CSV</a><form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
 {% if error %}<div role="alert" class="error">{{ error }}</div>{% endif %}
 {% if data %}
 <section class="cards" aria-label="Ключевые показатели">

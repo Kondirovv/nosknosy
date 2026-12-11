@@ -20,6 +20,7 @@ class CatalogCacheTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "NEXUS_CATALOG_CACHE_PATH": str(Path(folder) / "cache.sqlite3"),
             "NEXUS_CATALOG_REDIS_URL": "", "NEXUS_CATALOG_REDIS_TOKEN": "",
+            "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": "",
             "NEXUS_STOCK_ADMIN_KEY": "test-admin", "EVOTOR_TOKEN": "test-token",
         }))
         self.module = runpy.run_path(APP_PATH)
@@ -122,7 +123,7 @@ class CatalogCacheTests(unittest.TestCase):
         CatalogCache().save("scope", 10, {"store": "old"})
         self.assertEqual(CatalogCache().load("scope"), {"store": "new"})
 
-    def test_remote_backend_round_trip_without_local_disk(self):
+    def test_remote_backend_round_trip_with_local_mirror(self):
         commands = {}
         with patch.dict(os.environ, {
             "NEXUS_CATALOG_REDIS_URL": "https://cache.example.invalid",
@@ -138,7 +139,7 @@ class CatalogCacheTests(unittest.TestCase):
             with patch.object(CatalogCache, "_redis", redis):
                 CatalogCache().save("scope", 10, {"store": "example", "items": [{"id": "1"}]})
                 self.assertEqual(CatalogCache().load("scope")["items"], [{"id": "1"}])
-        self.assertFalse(Path(os.environ["NEXUS_CATALOG_CACHE_PATH"]).exists())
+        self.assertTrue(Path(os.environ["NEXUS_CATALOG_CACHE_PATH"]).exists())
 
     def test_deadline_clips_timeout_and_prevents_retry(self):
         globals_ = self.module["_get"].__globals__

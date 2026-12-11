@@ -3,6 +3,7 @@ import csv
 import io
 import os
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -16,7 +17,10 @@ PRODUCTS = "/stores/sample/products"
 
 class CatalogExportTests(unittest.TestCase):
     def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {
+            "NEXUS_CATALOG_CACHE_PATH": str(Path(directory) / "catalog.sqlite3"),
+            "NEXUS_CATALOG_REDIS_URL": "", "NEXUS_CATALOG_REDIS_TOKEN": "",
             "NEXUS_STOCK_ADMIN_KEY": "test-admin", "EVOTOR_TOKEN": "test-placeholder",
         }))
         self.client = APP.test_client()
@@ -44,8 +48,6 @@ class CatalogExportTests(unittest.TestCase):
         self.catalog(*pages)
         summary = self.client.get("/api/catalog/summary", headers=AUTH)
         self.assertEqual(summary.json["total_products"], 1131)
-        self.get.reset_mock()
-        self.catalog(*pages)
         response = self.client.get(EXPORT, query_string={
             "expected_count": summary.json["total_products"],
         }, headers=AUTH)
@@ -71,21 +73,27 @@ class CatalogExportTests(unittest.TestCase):
                     {"items": [{"id": "sample"}]}, *earlier_pages,
                     MODULE["UpstreamError"]("evotor_network_error"),
                 ]
+                failed = self.client.get("/api/catalog/summary", headers=AUTH)
+                self.assertEqual(failed.status_code, 502)
+                self.assertEqual(failed.json["error"], "evotor_network_error")
                 response = self.client.get(EXPORT, headers=AUTH)
-                self.assertEqual(response.status_code, 502)
-                self.assertEqual(response.json["error"], "evotor_network_error")
+                self.assertEqual(response.status_code, 503)
                 self.assertNotIn("Content-Disposition", response.headers)
 
     def test_repeated_cursor_sends_no_attachment(self):
         page = {"items": [{"id": "1"}], "paging": {"next_cursor": "same"}}
-        self.get.side_effect = [{"items": [{"id": "sample"}]}, page, page]
+        second_page = {"items": [{"id": "2"}], "paging": {"next_cursor": "same"}}
+        self.get.side_effect = [{"items": [{"id": "sample"}]}, page, second_page]
+        failed = self.client.get("/api/catalog/summary", headers=AUTH)
+        self.assertEqual(failed.status_code, 502)
+        self.assertEqual(failed.json["error"], "repeated_pagination_cursor")
         response = self.client.get(EXPORT, headers=AUTH)
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json["error"], "repeated_pagination_cursor")
+        self.assertEqual(response.status_code, 503)
         self.assertNotIn("Content-Disposition", response.headers)
 
     def test_count_mismatch_sends_no_attachment(self):
         self.catalog([{"id": "1"}])
+        self.client.get("/api/catalog/summary", headers=AUTH)
         response = self.client.get(EXPORT + "?expected_count=1131", headers=AUTH)
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json["actual_count"], 1)
@@ -104,11 +112,13 @@ class CatalogExportTests(unittest.TestCase):
         dashboard = self.client.get("/dashboard")
         self.assertEqual(dashboard.status_code, 200)
         self.assertIn(EXPORT + "?expected_count=1", dashboard.text)
-        self.catalog([{"id": "1", "name": "Товар"}])
+        self.get.reset_mock()
         self.assertEqual(self.client.get(EXPORT + "?expected_count=1").status_code, 200)
+        self.get.assert_not_called()
 
     def test_empty_catalog_can_be_exported(self):
         self.catalog([])
+        self.client.get("/api/catalog/summary", headers=AUTH)
         response = self.client.get(EXPORT + "?expected_count=0", headers=AUTH)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["X-Catalog-Row-Count"], "0")

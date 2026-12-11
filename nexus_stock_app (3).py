@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextvars import ContextVar
+from catalog_cache import CatalogCache, CatalogCacheError
 from decimal import Decimal, InvalidOperation
 from flask import Flask, Response, jsonify, request, redirect, render_template_string, session, url_for
 
@@ -81,6 +83,19 @@ class _NoEvotorRedirects(urllib.request.HTTPRedirectHandler):
 
 _evotor_opener = urllib.request.build_opener(_NoEvotorRedirects())
 _EVOTOR_TIMEOUT = 12
+_CATALOG_TIMEOUT = 20
+_catalog_deadline = ContextVar("catalog_deadline", default=None)
+
+
+def _remaining_catalog_time():
+    deadline = _catalog_deadline.get()
+    if deadline is None:
+        return float("inf")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise UpstreamError("catalog_sync_timeout")
+    return remaining
+
 _EVOTOR_RETRY_DELAY = 0.25
 _EVOTOR_RETRY_STATUS = {408, 500, 502, 503, 504}
 _EVOTOR_TRANSIENT_ERRNOS = {
@@ -116,17 +131,19 @@ def _get(path, cursor=None):
     })
     operation = "stores" if path == "/stores" else "products"
     for attempt in (1, 2):
+        timeout = min(_EVOTOR_TIMEOUT, _remaining_catalog_time())
         started = time.monotonic()
         # Opening covers DNS, TCP, TLS and waiting for HTTP response headers.
         phase = "open"
         status = None
         try:
-            with _evotor_opener.open(req, timeout=_EVOTOR_TIMEOUT) as response:
+            with _evotor_opener.open(req, timeout=timeout) as response:
                 phase = "read"
                 status = response.status
                 result = json.load(response)
             if not isinstance(result, dict) or not isinstance(result.get("items"), list):
                 raise ValueError
+            _remaining_catalog_time()
             return result
         except urllib.error.HTTPError as exc:
             status = exc.code
@@ -140,7 +157,10 @@ def _get(path, cursor=None):
             category, retryable = "invalid_response", False
             error = UpstreamError("unexpected_evotor_response")
 
-        retry = retryable and attempt == 1
+        budget = _catalog_deadline.get()
+        retry = retryable and attempt == 1 and (
+            budget is None or budget - time.monotonic() > _EVOTOR_RETRY_DELAY + 0.5
+        )
         # Log only fixed labels, counters, status codes, and elapsed time.
         app.logger.warning(
             "evotor_get operation=%s category=%s phase=%s status=%s attempt=%d retry=%s elapsed_ms=%d",
@@ -162,7 +182,12 @@ def _pages(path, start_cursor=None, max_pages=100):
             seen.add(cursor)
         page = _get(path, cursor)
         yield page
-        cursor = (page.get("paging") or {}).get("next_cursor")
+        paging = page.get("paging")
+        if paging is not None and not isinstance(paging, dict):
+            raise UpstreamError("invalid_upstream_data")
+        cursor = (paging or {}).get("next_cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise UpstreamError("invalid_upstream_data")
         if not cursor:
             return
     if cursor:
@@ -180,10 +205,6 @@ def _store_id():
     if not store_id:
         raise UpstreamError("store_id_missing")
     return urllib.parse.quote(str(store_id), safe="")
-
-
-def _product_path():
-    return "/stores/" + _store_id() + "/products"
 
 
 def _number(value):
@@ -245,67 +266,121 @@ def stores():
     return _safe_run(read)
 
 
-def _catalog_pages():
-    return _pages(_product_path(), max_pages=100)
+def _catalog_scope():
+    admin = os.environ["NEXUS_STOCK_ADMIN_KEY"].encode()
+    token = os.environ["EVOTOR_TOKEN"].encode()
+    digest = hmac.new(admin, API_BASE.encode() + b"\0" + token, "sha256").hexdigest()
+    return "nexus-stock:catalog:v1:" + digest
 
 
-def _analyze_catalog():
-    """Read the full catalogue; keep only summary and small issue samples in memory."""
-    count = pages = missing_cost = zero_cost = negative_stock = 0
+def _refresh_catalog(cache, scope):
+    version = time.time_ns() * 2
+    store = None
+    budget = _catalog_deadline.set(time.monotonic() + _CATALOG_TIMEOUT)
+    try:
+        store = _store_id()
+        latest = cache.load(scope)
+        if latest and latest["store"] != store:
+            # Immediately stop serving a snapshot from a previously resolved store.
+            cache.save(scope, version, {"store": store, "synced_at": None, "error": None})
+        items = []
+        seen_ids = set()
+        pages = 0
+        for page in _pages("/stores/" + store + "/products"):
+            pages += 1
+            for item in page["items"]:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                    raise UpstreamError("invalid_upstream_data")
+                if item["id"] in seen_ids:
+                    raise UpstreamError("duplicate_product_id")
+                seen_ids.add(item["id"])
+                items.append(item)
+        _remaining_catalog_time()
+    except (UpstreamError, KeyError, ValueError, TypeError) as exc:
+        if not isinstance(exc, UpstreamError):
+            exc = UpstreamError("invalid_upstream_data")
+        latest = cache.load(scope)
+        ambiguous = (
+            exc.kind in {"expected_exactly_one_store", "store_id_missing"}
+            or exc.status in {401, 403}
+        )
+        if ambiguous:
+            cache.save(scope, version + 1, {"store": None, "synced_at": None, "error": exc.kind})
+        elif _has_catalog(latest) and (store is None or latest["store"] == store):
+            cache.save(scope, version + 1, {**latest, "error": exc.kind})
+            return cache.load(scope)
+        raise exc from None
+    finally:
+        _catalog_deadline.reset(budget)
+
+    snapshot = {
+        "store": store, "synced_at": datetime.now(timezone.utc).isoformat(),
+        "items": items, "pages": pages, "error": None,
+    }
+    cache.save(scope, version + 1, snapshot)
+    return cache.load(scope)
+
+
+def _has_catalog(snapshot):
+    return snapshot is not None and snapshot["synced_at"] is not None
+
+
+def _analyze_catalog(snapshot):
+    """Compute the existing audit from a complete catalogue snapshot."""
+    count = missing_cost = zero_cost = negative_stock = 0
     zero_sale_price = below_cost = both = missing_code = missing_name = 0
     unknown_quantity = 0
     issue_examples = []
     negative_examples = []
     zero_cost_examples = []
     names = Counter()
-    for page in _catalog_pages():
-        pages += 1
-        for item in page["items"]:
-            count += 1
-            name = str(item.get("name") or "").strip()
-            if not name:
-                missing_name += 1
-            if not str(item.get("code") or "").strip():
-                missing_code += 1
-            if name:
-                names[name.casefold()] += 1
-            price = _number(item.get("price"))
-            cost = _number(item.get("cost_price"))
-            qty = _number(item.get("quantity"))
-            reasons = []
-            if cost is None:
-                missing_cost += 1
-            elif cost == 0:
-                zero_cost += 1
-                reasons.append("zero_cost_price")
-            if qty is None:
-                unknown_quantity += 1
-            elif qty < 0:
-                negative_stock += 1
-                reasons.append("negative_stock")
-                negative_examples.append({
-                    "name": name[:160], "code": item.get("code"),
-                    "quantity": str(qty),
-                    "measure_name": str(item.get("measure_name") or "")[:40],
-                })
-            if price is not None and price <= 0:
-                zero_sale_price += 1
-                reasons.append("nonpositive_sale_price")
-            if price is not None and cost is not None and price > 0 and cost > price:
-                below_cost += 1
-                reasons.append("sale_price_below_purchase_price")
-            if cost == 0 and qty is not None and qty < 0:
-                both += 1
-            if cost == 0 and len(zero_cost_examples) < 25:
-                zero_cost_examples.append({"name": name[:160], "code": item.get("code")})
-            if reasons and len(issue_examples) < 30:
-                issue_examples.append({
-                    "name": name[:120], "code": item.get("code"),
-                    "issues": reasons,
-                })
+    for item in snapshot["items"]:
+        count += 1
+        name = str(item.get("name") or "").strip()
+        if not name:
+            missing_name += 1
+        if not str(item.get("code") or "").strip():
+            missing_code += 1
+        if name:
+            names[name.casefold()] += 1
+        price = _number(item.get("price"))
+        cost = _number(item.get("cost_price"))
+        qty = _number(item.get("quantity"))
+        reasons = []
+        if cost is None:
+            missing_cost += 1
+        elif cost == 0:
+            zero_cost += 1
+            reasons.append("zero_cost_price")
+        if qty is None:
+            unknown_quantity += 1
+        elif qty < 0:
+            negative_stock += 1
+            reasons.append("negative_stock")
+            negative_examples.append({
+                "name": name[:160], "code": item.get("code"),
+                "quantity": str(qty),
+                "measure_name": str(item.get("measure_name") or "")[:40],
+            })
+        if price is not None and price <= 0:
+            zero_sale_price += 1
+            reasons.append("nonpositive_sale_price")
+        if price is not None and cost is not None and price > 0 and cost > price:
+            below_cost += 1
+            reasons.append("sale_price_below_purchase_price")
+        if cost == 0 and qty is not None and qty < 0:
+            both += 1
+        if cost == 0 and len(zero_cost_examples) < 25:
+            zero_cost_examples.append({"name": name[:160], "code": item.get("code")})
+        if reasons and len(issue_examples) < 30:
+            issue_examples.append({
+                "name": name[:120], "code": item.get("code"),
+                "issues": reasons,
+            })
     negative_examples.sort(key=lambda x: Decimal(x["quantity"]))
     return {
-        "store_count": 1, "total_products": count, "pages_loaded": pages,
+        "store_count": 1, "total_products": count, "pages_loaded": snapshot["pages"],
+        "last_synced_at": snapshot["synced_at"], "stale": bool(snapshot["error"]),
         "zero_cost_price_count": zero_cost,
         "missing_cost_price_count": missing_cost,
         "negative_stock_count": negative_stock,
@@ -327,7 +402,16 @@ def _analyze_catalog():
 @app.get("/api/catalog/summary")
 def catalog_summary():
     """Read-only full catalog audit, authorized with header or dashboard session."""
-    return _safe_run(_analyze_catalog)
+    def refresh():
+        try:
+            snapshot = _refresh_catalog(CatalogCache(), _catalog_scope())
+        except CatalogCacheError:
+            raise UpstreamError("catalog_cache_unavailable") from None
+        if not _has_catalog(snapshot):
+            raise UpstreamError("catalog_snapshot_unavailable")
+        return _analyze_catalog(snapshot)
+
+    return _safe_run(refresh)
 
 
 @app.get("/api/catalog/export.csv")
@@ -345,36 +429,42 @@ def catalog_export():
 
     text_columns = ("id", "name", "code", "article_number", "type", "measure_name")
     number_columns = ("price", "cost_price", "quantity")
-    count = 0
     try:
-        with io.StringIO(newline="") as output:
-            writer = csv.writer(output)
-            writer.writerow(text_columns + number_columns)
-            for page in _catalog_pages():
-                for item in page["items"]:
-                    if not isinstance(item, dict):
-                        return _response({"error": "invalid_upstream_data"}, 502)
-                    writer.writerow(
-                        [_safe_text(item.get(key)) for key in text_columns]
-                        + [item.get(key) for key in number_columns]
-                    )
-                    count += 1
-            if expected is not None and count != expected:
-                return _response({
-                    "error": "catalog_count_mismatch",
-                    "expected_count": expected,
-                    "actual_count": count,
-                    "message": "Каталог изменился. Обновите панель и повторите выгрузку.",
-                }, 409)
-            csv_bytes = output.getvalue().encode("utf-8-sig")
-    except UpstreamError as exc:
-        return _response({"error": exc.kind, "upstream_status": exc.status}, 502)
-    except (KeyError, TypeError, ValueError):
-        return _response({"error": "invalid_upstream_data"}, 502)
+        snapshot = CatalogCache().load(_catalog_scope())
+    except CatalogCacheError:
+        return _response({"error": "catalog_cache_unavailable"}, 503)
+    if not _has_catalog(snapshot):
+        return _response({"error": "catalog_snapshot_unavailable"}, 503)
+
+    count = len(snapshot["items"])
+    if count == 0 and snapshot["error"]:
+        return _response({"error": "catalog_snapshot_unavailable"}, 503)
+    requested_snapshot = request.args.get("snapshot")
+    if (expected is not None and count != expected) or (
+        requested_snapshot is not None and requested_snapshot != snapshot["synced_at"]
+    ):
+        return _response({
+            "error": "catalog_count_mismatch",
+            "expected_count": expected,
+            "actual_count": count,
+            "message": "Каталог изменился. Обновите панель и повторите выгрузку.",
+        }, 409)
+
+    with io.StringIO(newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(text_columns + number_columns)
+        for item in snapshot["items"]:
+            writer.writerow(
+                [_safe_text(item.get(key)) for key in text_columns]
+                + [item.get(key) for key in number_columns]
+            )
+        csv_bytes = output.getvalue().encode("utf-8-sig")
 
     response = Response(csv_bytes, content_type="text/csv; charset=utf-8")
     response.headers["Content-Disposition"] = 'attachment; filename="nexus_stock_evotor.csv"'
     response.headers["X-Catalog-Row-Count"] = str(count)
+    response.headers["X-Catalog-Synced-At"] = snapshot["synced_at"]
+    response.headers["X-Catalog-Stale"] = str(bool(snapshot["error"])).lower()
     return response
 
 
@@ -409,8 +499,8 @@ h1{font-size:clamp(25px,4vw,38px);line-height:1.16;margin:5px 0}h2{font-size:19p
 <p class="small">Ключ: Render → nexus-stock-evotor → Environment → NEXUS_STOCK_ADMIN_KEY</p></div></main>
 {% else %}
 <main class="shell">
-<div class="top"><div><div class="eyebrow">Складская аналитика</div><h1>Обзор каталога</h1><p>{% if data %}Данные получены из облака Эвотор · {{ checked_at }} МСК · {{ data.pages_loaded }} стр.{% else %}Обновление данных не удалось · {{ checked_at }} МСК{% endif %}</p></div>
-<div class="actions"><a class="btn alt" href="{{ url_for('dashboard') }}">↻ Обновить</a><a class="btn" href="{{ url_for('catalog_export', expected_count=data.total_products if data else none) }}">↓ Скачать CSV</a><form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
+<div class="top"><div><div class="eyebrow">Складская аналитика</div><h1>Обзор каталога</h1><p>{% if data %}Последняя успешная синхронизация · {{ synced_at }} МСК · {{ data.pages_loaded }} стр.{% else %}Нет успешно синхронизированного каталога{% endif %}</p></div>
+<div class="actions"><a class="btn alt" href="{{ url_for('dashboard', refresh=1) }}">↻ Обновить</a>{% if data and (data.total_products or not data.stale) %}<a class="btn" href="{{ url_for('catalog_export', expected_count=data.total_products, snapshot=data.last_synced_at) }}">↓ Скачать CSV</a>{% endif %}<form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
 {% if error %}<div role="alert" class="error">{{ error }}</div>{% endif %}
 {% if data %}
 <section class="cards" aria-label="Ключевые показатели">
@@ -441,7 +531,7 @@ h1{font-size:clamp(25px,4vw,38px);line-height:1.16;margin:5px 0}h2{font-size:19p
 {% for item in data.zero_cost_examples %}<tr><td>{{ item.name or 'Без названия' }}</td><td>{{ item.code or '—' }}</td><td class="warn">0 ₽</td></tr>{% else %}<tr><td colspan="3">Нет таких товаров</td></tr>{% endfor %}
 </tbody></table></div></section></div>
 {% endif %}
-<div class="foot">Nexus Stock 0.3 · Доступ только на чтение · Данные не изменяются и не сохраняются на сервере · CSV формируется по запросу</div>
+<div class="foot">Nexus Stock 0.3 · Доступ только на чтение · Каталог Эвотора доступен только для чтения · CSV формируется из последней синхронизации</div>
 </main>{% endif %}
 </body></html>'''
 
@@ -477,19 +567,35 @@ def dashboard_logout():
 def dashboard():
     if not _is_logged_in():
         return redirect(url_for("dashboard_login"))
-    checked_at = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")
+    denied = _authorize()
+    if denied is not None:
+        return denied
+    snapshot = None
+    error = None
     try:
-        audit = _analyze_catalog()
-        error = None
+        cache = CatalogCache()
+        scope = _catalog_scope()
+        snapshot = cache.load(scope)
+        if not _has_catalog(snapshot) or request.args.get("refresh") == "1":
+            # Clear the local reference in case refresh detects a store change.
+            snapshot = None
+            snapshot = _refresh_catalog(cache, scope)
+        if _has_catalog(snapshot) and snapshot["error"]:
+            error = "Не удалось обновить каталог. Показаны устаревшие данные. Код: " + snapshot["error"]
     except UpstreamError as exc:
-        audit = None
-        error = "Не удалось получить данные Эвотор. Код: " + exc.kind + (" (HTTP " + str(exc.status) + ")" if exc.status else "")
-    except (KeyError, ValueError, TypeError):
-        audit = None
-        error = "Ошибка формата ответа Эвотор."
+        error = "Не удалось получить данные Эвотор. Код: " + exc.kind
+    except CatalogCacheError:
+        error = "Хранилище каталога временно недоступно."
+
+    audit = synced_at = None
+    if _has_catalog(snapshot):
+        audit = _analyze_catalog(snapshot)
+        synced_at = datetime.fromisoformat(snapshot["synced_at"]).astimezone(
+            timezone(timedelta(hours=3))
+        ).strftime("%d.%m.%Y %H:%M:%S")
     return render_template_string(
         _DASHBOARD_TEMPLATE,
-        title="Склад", login=False, data=audit, checked_at=checked_at, error=error,
+        title="Склад", login=False, data=audit, synced_at=synced_at, error=error,
     )
 
 

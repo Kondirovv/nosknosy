@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from unittest.mock import Mock, patch
+from test_evotor_sync import inline_thread
 
 import catalog_cache
 from catalog_cache import CatalogCache, CatalogCacheError
@@ -216,7 +217,9 @@ class RedisReliabilityTests(unittest.TestCase):
         with client.session_transaction() as session:
             session["nexus_stock_logged_in"] = True
         with self.assertLogs("catalog_cache", "WARNING"):
-            page = client.get("/dashboard?refresh=1")
+            with patch.object(module["threading"], "Thread", side_effect=inline_thread):
+                client.get("/dashboard?refresh=1")
+            page = client.get("/dashboard?poll=1")
             calls = upstream.call_count
             response = client.get(EXPORT, headers=AUTH)
         self.assertEqual(upstream.call_count, calls)

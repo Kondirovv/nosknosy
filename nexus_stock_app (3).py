@@ -14,6 +14,7 @@ import http.client
 import json
 import socket
 import ssl
+import threading
 import time
 import hmac
 import hashlib
@@ -27,6 +28,8 @@ import urllib.request
 from collections import Counter
 from contextvars import ContextVar
 from catalog_cache import CatalogCache, CatalogCacheError
+import catalog_sync
+from evotor_transport import EvotorHTTPSHandler, EvotorSettings, attempt_deadline, network_phase
 from decimal import Decimal, InvalidOperation
 from flask import Flask, Response, jsonify, request, redirect, render_template_string, session, url_for
 
@@ -81,9 +84,7 @@ class _NoEvotorRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_evotor_opener = urllib.request.build_opener(_NoEvotorRedirects())
-_EVOTOR_TIMEOUT = 12
-_CATALOG_TIMEOUT = 20
+_evotor_opener = urllib.request.build_opener(_NoEvotorRedirects(), EvotorHTTPSHandler())
 _catalog_deadline = ContextVar("catalog_deadline", default=None)
 
 
@@ -96,12 +97,19 @@ def _remaining_catalog_time():
         raise UpstreamError("catalog_sync_timeout")
     return remaining
 
-_EVOTOR_RETRY_DELAY = 0.25
 _EVOTOR_RETRY_STATUS = {408, 500, 502, 503, 504}
 _EVOTOR_TRANSIENT_ERRNOS = {
     errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET,
     errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EPIPE,
 }
+
+
+def _evotor_settings():
+    try:
+        return EvotorSettings.from_environment()
+    except ValueError as exc:
+        app.logger.warning("evotor_config invalid_setting=%s", exc.args[0])
+        raise UpstreamError("evotor_config_invalid") from None
 
 
 def _network_failure(exc, phase):
@@ -130,17 +138,22 @@ def _get(path, cursor=None):
         "User-Agent": "NexusStock-ReadOnly/0.3",
     })
     operation = "stores" if path == "/stores" else "products"
-    for attempt in (1, 2):
-        timeout = min(_EVOTOR_TIMEOUT, _remaining_catalog_time())
+    settings = _evotor_settings()
+    for attempt in range(1, settings.max_attempts + 1):
+        timeout = min(settings.attempt_timeout, _remaining_catalog_time())
         started = time.monotonic()
         # Opening covers DNS, TCP, TLS and waiting for HTTP response headers.
         phase = "open"
         status = None
+        deadline_token = attempt_deadline.set(started + timeout)
+        phase_token = network_phase.set(phase)
         try:
             with _evotor_opener.open(req, timeout=timeout) as response:
-                phase = "read"
+                network_phase.set("read")
                 status = response.status
                 result = json.load(response)
+                if time.monotonic() >= started + timeout:
+                    raise TimeoutError
             if not isinstance(result, dict) or not isinstance(result.get("items"), list):
                 raise ValueError
             _remaining_catalog_time()
@@ -151,25 +164,30 @@ def _get(path, cursor=None):
             category, retryable = "http_status", status in _EVOTOR_RETRY_STATUS
             error = UpstreamError("evotor_http_error", status)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-            category, retryable = _network_failure(exc, phase)
+            category, retryable = _network_failure(exc, network_phase.get())
             error = UpstreamError("evotor_network_error")
         except ValueError:
             category, retryable = "invalid_response", False
             error = UpstreamError("unexpected_evotor_response")
 
+        finally:
+            phase = network_phase.get()
+            network_phase.reset(phase_token)
+            attempt_deadline.reset(deadline_token)
+
         budget = _catalog_deadline.get()
-        retry = retryable and attempt == 1 and (
-            budget is None or budget - time.monotonic() > _EVOTOR_RETRY_DELAY + 0.5
-        )
+        delay = settings.delay(attempt)
+        remaining = budget - time.monotonic() if budget is not None else float("inf")
+        retry = retryable and attempt < settings.max_attempts and remaining > delay + 0.5
         # Log only fixed labels, counters, status codes, and elapsed time.
         app.logger.warning(
-            "evotor_get operation=%s category=%s phase=%s status=%s attempt=%d retry=%s elapsed_ms=%d",
+            "evotor_get operation=%s category=%s phase=%s status=%s attempt=%d retry=%s elapsed_ms=%d timeout_ms=%d delay_ms=%d",
             operation, category, phase, status, attempt, retry,
-            int((time.monotonic() - started) * 1000),
+            int((time.monotonic() - started) * 1000), int(timeout * 1000), int(delay * 1000) if retry else 0,
         )
         if not retry:
             raise error from None
-        time.sleep(_EVOTOR_RETRY_DELAY)
+        time.sleep(delay)
 
 
 def _pages(path, start_cursor=None, max_pages=100):
@@ -259,10 +277,14 @@ def health():
 @app.get("/api/stores")
 def stores():
     def read():
-        shops = []
-        for page in _pages("/stores", max_pages=20):
-            shops.extend({"id": s.get("id"), "name": s.get("name")} for s in page["items"])
-        return {"stores": shops}
+        budget = _catalog_deadline.set(time.monotonic() + _evotor_settings().sync_timeout)
+        try:
+            shops = []
+            for page in _pages("/stores", max_pages=20):
+                shops.extend({"id": s.get("id"), "name": s.get("name")} for s in page["items"])
+            return {"stores": shops}
+        finally:
+            _catalog_deadline.reset(budget)
     return _safe_run(read)
 
 
@@ -276,7 +298,7 @@ def _catalog_scope():
 def _refresh_catalog(cache, scope):
     version = time.time_ns() * 2
     store = None
-    budget = _catalog_deadline.set(time.monotonic() + _CATALOG_TIMEOUT)
+    budget = _catalog_deadline.set(time.monotonic() + _evotor_settings().sync_timeout)
     try:
         store = _store_id()
         latest = cache.load(scope)
@@ -399,20 +421,77 @@ def _analyze_catalog(snapshot):
     }
 
 
-@app.get("/api/catalog/summary")
-def catalog_summary():
-    """Read-only full catalog audit, authorized with header or dashboard session."""
-    def refresh():
-        try:
-            cache = CatalogCache()
-            snapshot = _refresh_catalog(cache, _catalog_scope())
-        except CatalogCacheError:
-            raise UpstreamError("catalog_cache_unavailable") from None
+def _sync_lock_path(cache):
+    return cache.path + ".sync-lock"
+
+
+def _run_catalog_sync(connection, cache, scope):
+    error = None
+    try:
+        snapshot = _refresh_catalog(cache, scope)
         if not _has_catalog(snapshot):
             raise UpstreamError("catalog_snapshot_unavailable")
-        return {**_analyze_catalog(snapshot), "storage": cache.status()}
+        error = snapshot["error"]
+        return snapshot
+    except UpstreamError as exc:
+        error = exc.kind
+        raise
+    except CatalogCacheError:
+        error = "catalog_cache_unavailable"
+        raise UpstreamError(error) from None
+    except Exception:
+        error = "catalog_sync_failed"
+        app.logger.error("catalog_sync category=unexpected_failure")
+        raise UpstreamError(error) from None
+    finally:
+        try:
+            catalog_sync.finish(connection, scope, error)
+        except catalog_sync.SyncStateError:
+            app.logger.warning("catalog_sync category=status_write_failed")
 
-    return _safe_run(refresh)
+
+def _background_catalog_sync(connection, cache, scope):
+    try:
+        _run_catalog_sync(connection, cache, scope)
+    except UpstreamError as exc:
+        app.logger.warning("catalog_sync category=%s status=%s", exc.kind, exc.status)
+
+
+def _start_catalog_sync(cache, scope):
+    connection = catalog_sync.try_acquire(_sync_lock_path(cache))
+    if connection is None:
+        return
+    try:
+        threading.Thread(
+            target=_background_catalog_sync, args=(connection, CatalogCache(), scope),
+            name="nexus-catalog-sync", daemon=True,
+        ).start()
+    except (RuntimeError, CatalogCacheError):
+        catalog_sync.finish(connection, scope, "catalog_sync_start_failed")
+        raise catalog_sync.SyncStateError("catalog_sync_start_failed") from None
+
+
+@app.get("/api/catalog/summary")
+def catalog_summary():
+    """Preserve synchronous refresh for API clients when no sync is in progress."""
+    denied = _authorize()
+    if denied is not None:
+        return denied
+    try:
+        cache = CatalogCache()
+        scope = _catalog_scope()
+        connection = catalog_sync.try_acquire(_sync_lock_path(cache))
+        if connection is None:
+            snapshot = cache.load(scope)
+            if not _has_catalog(snapshot):
+                return _response({"refreshing": True}, 202)
+            return _response({**_analyze_catalog(snapshot), "storage": cache.status(), "refreshing": True})
+        snapshot = _run_catalog_sync(connection, cache, scope)
+        return _response({**_analyze_catalog(snapshot), "storage": cache.status(), "refreshing": False})
+    except UpstreamError as exc:
+        return _response({"error": exc.kind, "upstream_status": exc.status}, 502)
+    except (CatalogCacheError, catalog_sync.SyncStateError):
+        return _response({"error": "catalog_cache_unavailable"}, 503)
 
 
 @app.get("/api/catalog/export.csv")
@@ -476,6 +555,7 @@ def catalog_export():
 # The dashboard uses the existing secret; no password or Evotor token is written to logs.
 _DASHBOARD_TEMPLATE = '''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+{% if refreshing %}<meta http-equiv="refresh" content="5;url={{ url_for('dashboard', poll=1) }}">{% endif %}
 <title>{{ title }} | Nexus Stock</title><style>
 :root{color-scheme:light;--ink:#142034;--muted:#62708a;--paper:#f5f6fb;--line:#e4e8f0;--violet:#7345e3;--orange:#ff8d33}
 *{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
@@ -506,6 +586,7 @@ h1{font-size:clamp(25px,4vw,38px);line-height:1.16;margin:5px 0}h2{font-size:19p
 <main class="shell">
 <div class="top"><div><div class="eyebrow">Складская аналитика</div><h1>Обзор каталога</h1><p>{% if data %}Последняя успешная синхронизация · {{ synced_at }} МСК · {{ data.pages_loaded }} стр.{% else %}Нет успешно синхронизированного каталога{% endif %}</p></div>
 <div class="actions"><a class="btn alt" href="{{ url_for('dashboard', refresh=1) }}">↻ Обновить</a>{% if data and (data.total_products or not data.stale) %}<a class="btn" href="{{ url_for('catalog_export', expected_count=data.total_products, snapshot=data.last_synced_at) }}">↓ Скачать CSV</a>{% endif %}<form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
+{% if refreshing %}<p role="status">Каталог обновляется. Последний полный снимок доступен, если он уже получен.</p>{% endif %}
 {% if storage %}
 <p class="small">Redis: {{ storage_labels[storage.redis] }} · SQLite: {{ storage_labels[storage.sqlite] }}{% if storage.source %} · Снимок: {{ 'Redis' if storage.source == 'redis' else 'SQLite' }}{% endif %}</p>
 {% if storage.redis == 'unavailable' or storage.sqlite == 'unavailable' %}
@@ -584,20 +665,24 @@ def dashboard():
     snapshot = None
     error = None
     cache = None
+    refreshing = False
     try:
         cache = CatalogCache()
         scope = _catalog_scope()
+        refreshing, failure = catalog_sync.status(_sync_lock_path(cache), scope)
         snapshot = cache.load(scope)
-        if not _has_catalog(snapshot) or request.args.get("refresh") == "1":
-            # Clear the local reference in case refresh detects a store change.
-            snapshot = None
-            snapshot = _refresh_catalog(cache, scope)
+        if not refreshing and (
+            request.args.get("refresh") == "1"
+            or (not _has_catalog(snapshot) and not failure and request.args.get("poll") != "1")
+        ):
+            _start_catalog_sync(cache, scope)
+            refreshing = True
         if _has_catalog(snapshot) and snapshot["error"]:
             error = "Не удалось обновить каталог. Показаны устаревшие данные. Код: " + snapshot["error"]
-    except UpstreamError as exc:
-        error = "Не удалось получить данные Эвотор. Код: " + exc.kind
-    except CatalogCacheError:
-        error = "Хранилище каталога временно недоступно."
+        elif failure and not refreshing:
+            error = "Не удалось обновить каталог. Код: " + failure
+    except (CatalogCacheError, catalog_sync.SyncStateError):
+        error = "Хранилище каталога или состояние синхронизации временно недоступно."
 
     audit = synced_at = None
     if _has_catalog(snapshot):
@@ -607,7 +692,7 @@ def dashboard():
         ).strftime("%d.%m.%Y %H:%M:%S")
     return render_template_string(
         _DASHBOARD_TEMPLATE,
-        title="Склад", login=False, data=audit, synced_at=synced_at, error=error,
+        title="Склад", login=False, data=audit, synced_at=synced_at, error=error, refreshing=refreshing,
         storage=cache.status() if cache else {"redis": "configuration_error", "sqlite": "unchecked", "source": None},
         storage_labels={
             "available": "доступен", "unavailable": "недоступен", "disabled": "отключён",

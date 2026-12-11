@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+from test_evotor_sync import inline_thread
 
 MODULE = runpy.run_path(str(Path(__file__).with_name("nexus_stock_app (3).py")))
 APP = MODULE["app"]
@@ -110,7 +111,9 @@ class CatalogExportTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session["nexus_stock_logged_in"] = True
         self.catalog([{"id": "1", "name": "Товар"}])
-        dashboard = self.client.get("/dashboard")
+        with patch.object(MODULE["threading"], "Thread", side_effect=inline_thread):
+            self.client.get("/dashboard")
+        dashboard = self.client.get("/dashboard?poll=1")
         self.assertEqual(dashboard.status_code, 200)
         self.assertIn(EXPORT + "?expected_count=1", dashboard.text)
         self.get.reset_mock()

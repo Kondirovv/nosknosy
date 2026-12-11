@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from test_evotor_sync import inline_thread
 
 from catalog_cache import CatalogCache
 
@@ -44,7 +45,10 @@ class CatalogCacheTests(unittest.TestCase):
     def dashboard(self, refresh=False):
         with self.client.session_transaction() as session:
             session["nexus_stock_logged_in"] = True
-        return self.client.get("/dashboard" + ("?refresh=1" if refresh else ""))
+        if refresh:
+            with patch.object(self.module["threading"], "Thread", side_effect=inline_thread):
+                self.client.get("/dashboard?refresh=1")
+        return self.client.get("/dashboard?poll=1")
 
     def test_export_without_snapshot_does_not_contact_evotor(self):
         response = self.export()

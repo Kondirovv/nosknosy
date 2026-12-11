@@ -307,7 +307,7 @@ def _refresh_catalog(cache, scope):
         if ambiguous:
             cache.save(scope, version + 1, {"store": None, "synced_at": None, "error": exc.kind})
         elif _has_catalog(latest) and (store is None or latest["store"] == store):
-            cache.save(scope, version + 1, {**latest, "error": exc.kind})
+            cache.mark_stale(scope, latest, exc.kind)
             return cache.load(scope)
         raise exc from None
     finally:
@@ -404,12 +404,13 @@ def catalog_summary():
     """Read-only full catalog audit, authorized with header or dashboard session."""
     def refresh():
         try:
-            snapshot = _refresh_catalog(CatalogCache(), _catalog_scope())
+            cache = CatalogCache()
+            snapshot = _refresh_catalog(cache, _catalog_scope())
         except CatalogCacheError:
             raise UpstreamError("catalog_cache_unavailable") from None
         if not _has_catalog(snapshot):
             raise UpstreamError("catalog_snapshot_unavailable")
-        return _analyze_catalog(snapshot)
+        return {**_analyze_catalog(snapshot), "storage": cache.status()}
 
     return _safe_run(refresh)
 
@@ -430,7 +431,8 @@ def catalog_export():
     text_columns = ("id", "name", "code", "article_number", "type", "measure_name")
     number_columns = ("price", "cost_price", "quantity")
     try:
-        snapshot = CatalogCache().load(_catalog_scope())
+        cache = CatalogCache()
+        snapshot = cache.load(_catalog_scope())
     except CatalogCacheError:
         return _response({"error": "catalog_cache_unavailable"}, 503)
     if not _has_catalog(snapshot):
@@ -465,6 +467,9 @@ def catalog_export():
     response.headers["X-Catalog-Row-Count"] = str(count)
     response.headers["X-Catalog-Synced-At"] = snapshot["synced_at"]
     response.headers["X-Catalog-Stale"] = str(bool(snapshot["error"])).lower()
+    response.headers["X-Catalog-Redis"] = cache.redis_status
+    response.headers["X-Catalog-SQLite"] = cache.sqlite_status
+    response.headers["X-Catalog-Storage"] = cache.source
     return response
 
 
@@ -501,6 +506,12 @@ h1{font-size:clamp(25px,4vw,38px);line-height:1.16;margin:5px 0}h2{font-size:19p
 <main class="shell">
 <div class="top"><div><div class="eyebrow">Складская аналитика</div><h1>Обзор каталога</h1><p>{% if data %}Последняя успешная синхронизация · {{ synced_at }} МСК · {{ data.pages_loaded }} стр.{% else %}Нет успешно синхронизированного каталога{% endif %}</p></div>
 <div class="actions"><a class="btn alt" href="{{ url_for('dashboard', refresh=1) }}">↻ Обновить</a>{% if data and (data.total_products or not data.stale) %}<a class="btn" href="{{ url_for('catalog_export', expected_count=data.total_products, snapshot=data.last_synced_at) }}">↓ Скачать CSV</a>{% endif %}<form method="post" action="{{ url_for('dashboard_logout') }}"><button class="btn alt" type="submit">Выйти</button></form></div></div>
+{% if storage %}
+<p class="small">Redis: {{ storage_labels[storage.redis] }} · SQLite: {{ storage_labels[storage.sqlite] }}{% if storage.source %} · Снимок: {{ 'Redis' if storage.source == 'redis' else 'SQLite' }}{% endif %}</p>
+{% if storage.redis == 'unavailable' or storage.sqlite == 'unavailable' %}
+<div role="status" class="error">Одно из хранилищ каталога недоступно. Используется доступная копия, если она есть.</div>
+{% endif %}
+{% endif %}
 {% if error %}<div role="alert" class="error">{{ error }}</div>{% endif %}
 {% if data %}
 <section class="cards" aria-label="Ключевые показатели">
@@ -572,6 +583,7 @@ def dashboard():
         return denied
     snapshot = None
     error = None
+    cache = None
     try:
         cache = CatalogCache()
         scope = _catalog_scope()
@@ -596,6 +608,11 @@ def dashboard():
     return render_template_string(
         _DASHBOARD_TEMPLATE,
         title="Склад", login=False, data=audit, synced_at=synced_at, error=error,
+        storage=cache.status() if cache else {"redis": "configuration_error", "sqlite": "unchecked", "source": None},
+        storage_labels={
+            "available": "доступен", "unavailable": "недоступен", "disabled": "отключён",
+            "unchecked": "не проверен", "configuration_error": "ошибка конфигурации",
+        },
     )
 
 

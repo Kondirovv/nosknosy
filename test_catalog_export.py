@@ -21,6 +21,7 @@ class CatalogExportTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "NEXUS_CATALOG_CACHE_PATH": str(Path(directory) / "catalog.sqlite3"),
             "NEXUS_CATALOG_REDIS_URL": "", "NEXUS_CATALOG_REDIS_TOKEN": "",
+            "UPSTASH_REDIS_REST_URL": "", "UPSTASH_REDIS_REST_TOKEN": "",
             "NEXUS_STOCK_ADMIN_KEY": "test-admin", "EVOTOR_TOKEN": "test-placeholder",
         }))
         self.client = APP.test_client()

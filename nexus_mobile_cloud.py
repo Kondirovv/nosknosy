@@ -44,7 +44,7 @@ def register(app,authenticate,command=redis_command):
         return os.getenv('NEXUS_MOBILE_CLOUD_ENABLED')=='1'
     @app.route('/mobile-cloud/v1/cache/<kind>',methods=['GET','POST'])
     def mobile_cloud_cache(kind):
-        if kind not in LIMIT or not enabled():return safe({'error':'unavailable'},404)
+        if kind not in LIMIT or not enabled() or os.getenv('NEXUS_MOBILE_LEGACY_ENABLED')!='1':return safe({'error':'unavailable'},404)
         if request.method=='GET':
             if not authenticate():return safe({'error':'login_required'},401)
             try:

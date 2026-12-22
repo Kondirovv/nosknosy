@@ -1,60 +1,248 @@
 'use strict';
-// Owner password unlocks only in browser; no password is sent to server.
-const remoteNativeFetch=window.fetch.bind(window);
-let remotePhrase=null, remoteSession=null, remoteEpoch=0, reportBundle=null, reportRead=0, liveBundle=null, liveRead=0;
+// The owner password, proof, unwrapped private key and decrypted snapshots exist only in this page's memory.
+const remoteNativeFetch=window.fetch.bind(window),remoteSubtle=()=>window.isSecureContext&&crypto.subtle;
+const remoteUtf8=s=>new TextEncoder().encode(s),remoteBase='/mobile-cloud/v2';
+let remotePrivate=null,remoteFingerprint=null,remoteSession=null,remoteEpoch=0,remoteStarted=0,remoteActivity=0,remoteCheck=0;
+let reportBundle=null,reportRead=0,liveBundle=null,liveRead=0,remoteCheckPending=false,remoteLoginPending=false,remoteEnrollPending=false;
 const response=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
 const remoteETags=new Map();
-const b64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-async function remoteDecode(e,kind,pass){
- if(e.v!==1||e.kind!==kind||!Number.isInteger(e.created)||!Number.isInteger(e.expires)||e.expires*1000<=Date.now()||e.created*1000>Date.now()+30000||e.expires-e.created>(kind==='live'?86400:172800))throw Error('bad_envelope');
- const salt=b64(e.salt),iv=b64(e.nonce),cipher=b64(e.cipher);
- if(salt.length!==16||iv.length!==12||cipher.length>(kind==='live'?400000:2000000))throw Error('size');
- const raw=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
- const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:310000,hash:'SHA-256'},raw,{name:'AES-GCM',length:256},false,['decrypt']);
- const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode('NexusMobileCloud-v1:'+kind+':'+e.created+':'+e.expires)},key,cipher);
- return JSON.parse(new TextDecoder().decode(clear))
+const remoteHex=buf=>Array.from(new Uint8Array(buf),x=>x.toString(16).padStart(2,'0')).join('');
+function remoteB64(data){let s='';const a=new Uint8Array(data);for(let i=0;i<a.length;i+=8192)s+=String.fromCharCode(...a.subarray(i,i+8192));return btoa(s)}
+function remoteBytes(s,max,exact){
+ if(typeof s!=='string'||s.length>4*Math.ceil(max/3)||!s.length||s.length%4||!/^[A-Za-z0-9+/]+={0,2}$/.test(s))throw Error('invalid encoding');
+ const a=Uint8Array.from(atob(s),c=>c.charCodeAt(0));if(a.length>max||exact!==undefined&&a.length!==exact||remoteB64(a)!==s)throw Error('invalid length');return a
 }
-async function remoteGet(kind,pass,epoch){
- const prior=remoteETags.get(kind),headers={};
- if(prior)headers['If-None-Match']=prior.etag;
- const r=await remoteNativeFetch('/mobile-cloud/v1/cache/'+kind,{credentials:'same-origin',redirect:'error',cache:'no-store',headers});
+function remotePasswordOK(p){return typeof p==='string'&&p.length>=16&&p.length<=256}
+async function remoteDigest(bytes){return remoteHex(await crypto.subtle.digest('SHA-256',bytes))}
+async function remoteDerive(p,salt,proof=false){
+ const encoded=remoteUtf8(p);let raw;
+ try{raw=await crypto.subtle.importKey('raw',encoded,'PBKDF2',false,[proof?'deriveBits':'deriveKey'])}finally{encoded.fill(0)}
+ const params={name:'PBKDF2',salt,iterations:310000,hash:'SHA-256'};
+ if(proof)return new Uint8Array(await crypto.subtle.deriveBits(params,raw,256));
+ return crypto.subtle.deriveKey(params,raw,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+}
+async function remoteAPI(route,method='GET',body,csrf,headers={}){
+ const h={...headers};if(method==='POST'){h['Content-Type']='application/json';h['X-Nexus-Request']='1';if(csrf)h['X-CSRF-Token']=csrf}
+ return remoteNativeFetch(remoteBase+route,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',redirect:'error'})
+}
+function remoteError(status){return Object.assign(Error('request failed'),{status})}
+async function remoteJSON(route,method='GET',body,csrf){
+ const r=await remoteAPI(route,method,body,csrf);if(!r.ok)throw remoteError(r.status);
+ return r.status===204?{}:r.json()
+}
+function remoteKeyValid(key){
+ const a=key.algorithm;return a.name==='RSA-OAEP'&&a.modulusLength===3072&&a.hash.name==='SHA-256'&&Array.from(a.publicExponent).join(',')==='1,0,1'
+}
+async function remoteCheckPair(pub,priv){
+ if(!remoteKeyValid(pub)||!remoteKeyValid(priv))throw Error('key algorithm');
+ const challenge=crypto.getRandomValues(new Uint8Array(32));
+ const enc=await crypto.subtle.encrypt({name:'RSA-OAEP'},pub,challenge);
+ const clear=new Uint8Array(await crypto.subtle.decrypt({name:'RSA-OAEP'},priv,enc));
+ let diff=clear.length^challenge.length;for(let i=0;i<challenge.length;i++)diff|=clear[i]^challenge[i];
+ challenge.fill(0);clear.fill(0);if(diff)throw Error('key mismatch')
+}
+async function remoteEnroll(password,csrf){
+ if(!remoteSubtle()||!remotePasswordOK(password)||typeof csrf!=='string'||!csrf)throw Error('enroll unavailable');
+ const pair=await crypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:3072,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);
+ await remoteCheckPair(pair.publicKey,pair.privateKey);
+ const pub=new Uint8Array(await crypto.subtle.exportKey('spki',pair.publicKey)),fingerprint=await remoteDigest(pub);
+ const pkcs8=new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey));
+ const salt=crypto.getRandomValues(new Uint8Array(16)),nonce=crypto.getRandomValues(new Uint8Array(12)),proofSalt=crypto.getRandomValues(new Uint8Array(16));
+ const key=await remoteDerive(password,salt),proof=await remoteDerive(password,proofSalt,true);
+ try{
+  const wrapped=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce,additionalData:remoteUtf8('NexusMobileOwner-v2')},key,pkcs8);
+  const result=await remoteJSON('/enroll','POST',{public:remoteB64(pub),wrapped:remoteB64(wrapped),wrap_salt:remoteB64(salt),wrap_nonce:remoteB64(nonce),auth_salt:remoteB64(proofSalt),auth_proof:remoteB64(proof)},csrf);
+  if(result.fingerprint!==fingerprint)throw Error('enrollment fingerprint mismatch');return fingerprint
+ }finally{pkcs8.fill(0);proof.fill(0)}
+}
+async function remoteUnlock(password,epoch){
+ if(!remoteSubtle()||!remotePasswordOK(password))throw remoteError(401);
+ const st=await remoteJSON('/status');if(st.enrolled!==true)throw remoteError(401);
+ const salt=remoteBytes(st.auth_salt,16,16),proof=await remoteDerive(password,salt,true);let value;
+ try{value=await remoteJSON('/login','POST',{auth_proof:remoteB64(proof)})}finally{proof.fill(0)}
+ try{
+  const pub=remoteBytes(value.public,1024),fingerprint=await remoteDigest(pub);
+  if(!/^[\da-f]{64}$/.test(value.fingerprint)||value.fingerprint!==fingerprint||typeof value.csrf!=='string'||!value.csrf)throw Error('fingerprint mismatch');
+  const wrapSalt=remoteBytes(value.wrap_salt,16,16),nonce=remoteBytes(value.wrap_nonce,12,12),wrapped=remoteBytes(value.wrapped,8192);
+  const key=await remoteDerive(password,wrapSalt);
+  const clear=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:nonce,additionalData:remoteUtf8('NexusMobileOwner-v2')},key,wrapped));
+  let priv;try{priv=await crypto.subtle.importKey('pkcs8',clear,{name:'RSA-OAEP',hash:'SHA-256'},false,['decrypt'])}finally{clear.fill(0)}
+  const pubKey=await crypto.subtle.importKey('spki',pub,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
+  await remoteCheckPair(pubKey,priv);
+  if(epoch!==remoteEpoch)throw Error('session ended');
+  remotePrivate=priv;remoteFingerprint=fingerprint;remoteSession=value.csrf;remoteStarted=remoteActivity=remoteCheck=Date.now();
+  remoteShowFingerprint(fingerprint);return value.csrf
+ }catch(e){if(typeof value?.csrf==='string')remoteAPI('/logout','POST',{},value.csrf).catch(()=>{});throw e}
+}
+async function remoteDecode(e,kind,priv,fingerprint){
+ const now=Date.now();
+ if(!priv||e.v!==2||e.kind!==kind||e.fingerprint!==fingerprint||!Number.isInteger(e.created)||!Number.isInteger(e.expires)||e.expires*1000<=now||e.created*1000>now+30000||e.expires<=e.created||e.expires-e.created>(kind==='live'?86400:172800))throw Error('bad envelope');
+ const nonce=remoteBytes(e.nonce,12,12),encryptedKey=remoteBytes(e.wrapped_key,384,384),cipher=remoteBytes(e.cipher,kind==='live'?400000:2000000);
+ const aesRaw=new Uint8Array(await crypto.subtle.decrypt({name:'RSA-OAEP'},priv,encryptedKey));
+ if(aesRaw.length!==32){aesRaw.fill(0);throw Error('bad key')}
+ let aes;try{aes=await crypto.subtle.importKey('raw',aesRaw,{name:'AES-GCM'},false,['decrypt'])}finally{aesRaw.fill(0)}
+ const clear=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:nonce,additionalData:remoteUtf8('NexusMobileCloud-v2:'+kind+':'+e.created+':'+e.expires+':'+fingerprint)},aes,cipher));
+ try{return JSON.parse(new TextDecoder().decode(clear))}finally{clear.fill(0)}
+}
+async function remoteGet(kind,epoch){
+ const prior=remoteETags.get(kind),headers={};if(prior)headers['If-None-Match']=prior.etag;
+ const r=await remoteAPI('/cache/'+kind,'GET',undefined,undefined,headers);
  if(r.status===304&&prior){if(remoteEpoch!==epoch||prior.expires*1000<=Date.now())throw Error('expired');return prior.data}
- if(!r.ok)throw Object.assign(Error('unavailable'),{status:r.status});
- const e=await r.json(),result=await remoteDecode(e,kind,pass);
+ if(!r.ok)throw remoteError(r.status);
+ const e=await r.json(),result=await remoteDecode(e,kind,remotePrivate,remoteFingerprint);
  if(remoteEpoch!==epoch)throw Error('session ended');
  const etag=r.headers.get('ETag');if(etag)remoteETags.set(kind,{etag,expires:e.expires,data:result});return result
 }
-function remoteClear(){remoteETags.clear();remoteEpoch++;remotePhrase=null;remoteSession=null;reportBundle=null;liveBundle=null;reportRead=0;liveRead=0}
+function remoteClear(){
+ remoteETags.clear();remoteEpoch++;remotePrivate=null;remoteFingerprint=null;remoteSession=null;reportBundle=null;liveBundle=null;reportRead=liveRead=remoteStarted=remoteActivity=remoteCheck=0
+}
+function remoteClearApp(reason){
+ try{
+  view.epoch++;view.authenticated=false;view.offline=false;view.csrf=null;view.current=null;view.query='';cache.clear();lastLiveSeen=null;salesNotice=null;lastAlerts=null;
+  document.getElementById('search').value='';showLogin();if(reason)status(reason,true)
+ }catch(e){}
+}
+async function remoteLock(reason,notify=true){
+ const csrf=remoteSession;remoteClear();remoteClearApp(reason);
+ if(notify&&csrf)try{await remoteAPI('/logout','POST',{},csrf)}catch(e){}
+}
+function remoteExpired(now=Date.now()){
+ return !!remotePrivate&&(now-remoteActivity>=1200000||now-remoteStarted>=28800000)
+}
+async function remoteValidateSession(){
+ if(remoteExpired()){await remoteLock('Сеанс заблокирован. Войдите снова.');return false}
+ if(!remotePrivate)return false;
+ if(Date.now()-remoteCheck<60000)return true;
+ const epoch=remoteEpoch;
+ try{const s=await remoteJSON('/session');if(epoch!==remoteEpoch)return false;if(s.csrf!==remoteSession){await remoteLock('Сеанс отозван. Войдите снова.',false);return false}remoteCheck=Date.now();return true}
+ catch(e){if(e.status===401||e.status===403){if(epoch===remoteEpoch)await remoteLock('Сеанс отозван. Войдите снова.',false);return false}throw e}
+}
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
  if(u.origin!==location.origin||!route.startsWith('/api/'))throw Error('unsupported route');
  try{
  if(route==='/api/login'&&method==='POST'){
-   remoteClear();const epoch=remoteEpoch,p=JSON.parse(options.body).password;
-   if(typeof p!=='string'||p.length<16||p.length>256)return response({error:'bad_password'},401);
-   liveBundle=await remoteGet('live',p,epoch);liveRead=Date.now();remotePhrase=p;remoteSession=crypto.randomUUID();return response({csrf:remoteSession})
+  if(remoteLoginPending)return response({error:'login_busy'},429);
+  remoteLoginPending=true;
+  try{
+   const old=remoteSession;remoteClear();if(old)await remoteAPI('/logout','POST',{},old).catch(()=>{});
+   const epoch=remoteEpoch,p=JSON.parse(options.body).password;
+   return response({csrf:await remoteUnlock(p,epoch)})
+  }finally{remoteLoginPending=false}
  }
- if(route==='/api/logout'&&method==='POST'){remoteClear();return response({ok:true})}
- if(!remotePhrase)return response({error:'login_required'},401);
+ if(route==='/api/logout'&&method==='POST'){
+  const csrf=remoteSession||new Headers(options.headers).get('X-CSRF-Token');remoteClear();
+  if(!csrf)return response({error:'login_required'},401);
+  const r=await remoteAPI('/logout','POST',{},csrf);return response({ok:r.ok},r.status===204?200:r.status)
+ }
+ if(route==='/api/session'&&!remotePrivate){
+  // Existing app startup never creates an unlocked session from a cookie. Only return CSRF for pending logout.
+  let pending=false;try{pending=localStorage.getItem('nexusMobileCloudLogoutPending')==='1'}catch(e){}
+  if(pending){const r=await remoteAPI('/session');if(r.ok){const a=await r.json();return response({csrf:a.csrf})}if(r.status!==401)return response({error:'unavailable'},r.status)}
+  return response({error:'login_required'},401)
+ }
+ if(!remotePrivate||!await remoteValidateSession())return response({error:'login_required'},401);
  if(method!=='GET')return response({error:'read_only'},405);
  if(route==='/api/session')return response({csrf:remoteSession});
  const epoch=remoteEpoch;let data;
  if(route==='/api/live'||route==='/api/alerts'){
-   if(!liveBundle||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',remotePhrase,epoch);liveRead=Date.now()}
-   if(route==='/api/live')data=liveBundle.live;else data=liveBundle.alerts
+  const cached=remoteETags.get('live');if(!liveBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',epoch);liveRead=Date.now()}
+  if(route==='/api/live')data=liveBundle.live;else data=liveBundle.alerts
  }else{
-   if(!reportBundle||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',remotePhrase,epoch);reportRead=Date.now()}
-   if(route==='/api/catalog')data=reportBundle.catalog;
-   else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
-   if(data){
-      const k=route==='/api/catalog'?'items':'rows',q=(u.searchParams.get('q')||'').toLocaleLowerCase(),page=Number(u.searchParams.get('page')||1);
-      if(q.length>120||!Number.isInteger(page)||page<1||page>1000)return response({error:'bad_query'},400);
-      const rows=q?data[k].filter(x=>JSON.stringify(x).toLocaleLowerCase().includes(q)):data[k];
-      data={...data,total:rows.length,page,page_size:40,[k]:rows.slice(40*(page-1),40*page)}
-   }
+  const cached=remoteETags.get('reports');if(!reportBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',epoch);reportRead=Date.now()}
+  if(route==='/api/catalog')data=reportBundle.catalog;
+  else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
+  if(data){
+   const k=route==='/api/catalog'?'items':'rows',q=(u.searchParams.get('q')||'').toLocaleLowerCase(),page=Number(u.searchParams.get('page')||1);
+   if(q.length>120||!Number.isInteger(page)||page<1||page>1000)return response({error:'bad_query'},400);
+   const rows=q?data[k].filter(x=>JSON.stringify(x).toLocaleLowerCase().includes(q)):data[k];
+   data={...data,total:rows.length,page,page_size:40,[k]:rows.slice(40*(page-1),40*page)}
+  }
  }
- if(!data)return response({error:'snapshot_unavailable'},503);
- return response(data)
- }catch(e){if(e.status===401){remoteClear();return response({error:'login_required'},401)}return response({error:'snapshot_unavailable'},503)}
+ if(remoteEpoch!==epoch||!remotePrivate)return response({error:'login_required'},401);
+ if(!data)return response({error:'snapshot_unavailable'},503);return response(data)
+ }catch(e){if(e.status===401||e.status===403){await remoteLock('Сеанс завершён. Войдите снова.',false);return response({error:'login_required'},401)}return response({error:'snapshot_unavailable'},503)}
 }
-window.addEventListener('pagehide',remoteClear);
+function remoteShowFingerprint(fingerprint){
+ const el=document.getElementById('ownerFingerprint');
+ if(el&&/^[\da-f]{64}$/.test(fingerprint||'')){el.textContent='Отпечаток ключа (SHA-256): '+fingerprint;el.hidden=false}
+}
+let remoteAdminStatus=null,remoteOfflineStarted=0,remoteOfflineActivity=0;
+function remoteStatusText(message){document.getElementById('ownerSetupStatus').textContent=message}
+async function remoteRefreshSetup(){
+ const setup=document.getElementById('ownerEnroll'),form=document.getElementById('loginForm'),admin=document.getElementById('ownerAdmin');
+ setup.hidden=true;admin.hidden=true;form.hidden=true;remoteAdminStatus=null;
+ if(!remoteSubtle()){remoteStatusText('Требуется защищённое HTTPS-подключение и Web Crypto.');return}
+ try{
+  const st=await remoteJSON('/status');remoteAdminStatus=st;
+  form.hidden=st.enrolled!==true;setup.hidden=st.enrolled===true||st.can_enroll!==true;
+  admin.hidden=st.enrolled!==true||st.can_admin!==true;
+  if(st.enrolled)remoteStatusText('Войдите с паролем мобильного приложения.');
+  else if(st.can_enroll)remoteStatusText('Создайте один новый пароль мобильного приложения. Он нужен и для входа, и для расшифровки.');
+  else remoteStatusText('Первичную настройку может выполнить только владелец. Сначала войдите в закрытую панель.');
+  if(st.fingerprint)remoteShowFingerprint(st.fingerprint)
+ }catch(e){remoteStatusText('Сервис настройки недоступен. Офлайн-снимок можно открыть отдельно, если он ранее сохранён.')}
+}
+async function remoteAdminAction(kind){
+ try{
+  const st=await remoteJSON('/status');if(!st.enrolled||st.can_admin!==true||typeof st.csrf!=='string')throw Error('admin required');
+  let payload;
+  if(kind==='revoke'){
+   if(!window.confirm('Отозвать все мобильные сессии? Для входа снова потребуется пароль.'))return;
+   payload={confirm:'REVOKE'}
+  }else{
+   if(!/^[\da-f]{64}$/.test(st.fingerprint||'')||!window.confirm('Сбросить ключ мобильного приложения? Старые облачные снимки не будут доступны. Понадобится повторно создать пароль и подтвердить новый отпечаток на компьютере.'))return;
+   payload={confirm:'RESET',fingerprint:st.fingerprint}
+  }
+  await remoteJSON('/'+kind,'POST',payload,st.csrf);await remoteLock('Сеансы закрыты.',false);
+  if(kind==='reset'){const el=document.getElementById('ownerFingerprint');el.hidden=true;el.textContent='';try{await clearDB()}catch(e){}}
+  await remoteRefreshSetup()
+ }catch(e){remoteStatusText('Действие не выполнено. Проверьте подключение и авторизацию владельца.')}
+}
+function remoteInitSetup(){
+ document.getElementById('ownerEnrollForm').onsubmit=async e=>{
+  e.preventDefault();if(remoteEnrollPending)return;
+  let p=document.getElementById('ownerPassword').value,again=document.getElementById('ownerConfirm').value;
+  document.getElementById('ownerPassword').value='';document.getElementById('ownerConfirm').value='';
+  if(!remotePasswordOK(p)||p!==again){remoteStatusText('Пароль должен содержать не менее 16 символов. Повторите его без ошибок.');return}
+  remoteEnrollPending=true;const button=document.getElementById('ownerEnrollSubmit');button.disabled=true;
+  try{
+   remoteStatusText('Создаём ключ шифрования. Это может занять несколько секунд.');
+   const st=await remoteJSON('/status');if(st.enrolled||st.can_enroll!==true)throw Error('admin required');
+   const fingerprint=await remoteEnroll(p,st.csrf);
+   await remoteRefreshSetup();remoteShowFingerprint(fingerprint);
+   remoteStatusText('Пароль создан. Сверьте отпечаток SHA-256 на компьютере магазина перед публикацией данных. Теперь можно войти с новым паролем.')
+  }catch(e){remoteStatusText('Настройка не завершена. Проверьте вход владельца и подключение.')}
+  finally{p=again='';button.disabled=false;remoteEnrollPending=false}
+ };
+ document.getElementById('logout').addEventListener('click',remoteClear,{capture:true});
+ document.getElementById('ownerRevoke').onclick=()=>remoteAdminAction('revoke');document.getElementById('ownerReset').onclick=()=>remoteAdminAction('reset');
+ document.getElementById('ownerRetry').onclick=remoteRefreshSetup;
+ remoteRefreshSetup()
+}
+function remoteActivityEvent(){
+ const now=Date.now();if(remotePrivate){if(remoteExpired(now)){remoteLock('Сеанс заблокирован. Войдите снова.');return}remoteActivity=now}
+ else if(typeof view!=='undefined'&&view.offline){if(!remoteOfflineStarted)remoteOfflineStarted=now;remoteOfflineActivity=now}
+}
+for(const event of ['pointerdown','keydown','touchstart','scroll'])window.addEventListener(event,remoteActivityEvent,{passive:true,capture:true});
+async function remoteTick(){
+ if(remoteExpired()){await remoteLock('Сеанс заблокирован. Войдите снова.');return}
+ if(typeof view!=='undefined'&&view.offline){const now=Date.now();if(!remoteOfflineStarted)remoteOfflineStarted=remoteOfflineActivity=now;if(now-remoteOfflineStarted>=28800000||now-remoteOfflineActivity>=1200000){remoteOfflineStarted=remoteOfflineActivity=0;remoteClearApp('Офлайн-сеанс заблокирован. Откройте снимок снова.')}return}
+ remoteOfflineStarted=remoteOfflineActivity=0;
+ if(remotePrivate){
+  for(const [kind,entry] of remoteETags){
+   if(entry.expires*1000>Date.now())continue;
+   remoteETags.delete(kind);
+   if(kind==='live'){liveBundle=null;liveRead=0}else{reportBundle=null;reportRead=0}
+   try{for(const key of [...cache.keys()]){if((kind==='live')===key.startsWith('/api/live'))cache.delete(key)}
+    if((kind==='live')===(view.tab==='live')){view.epoch++;view.current=null;document.getElementById('content').replaceChildren();status('Срок действия снимка истёк. Обновите данные.',true)}
+   }catch(e){}
+  }
+ }
+ if(!remotePrivate||document.visibilityState!=='visible'||!navigator.onLine||remoteCheckPending)return;
+ remoteCheckPending=true;try{await remoteValidateSession()}catch(e){}finally{remoteCheckPending=false}
+}
+document.addEventListener('DOMContentLoaded',remoteInitSetup);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')remoteTick()});
+setInterval(remoteTick,15000);
+window.addEventListener('pagehide',()=>{remoteClear();remoteClearApp('');remoteOfflineStarted=remoteOfflineActivity=0});

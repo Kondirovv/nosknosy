@@ -17,6 +17,7 @@ import ssl
 import threading
 import time
 import hmac
+from nexus_auth import secure_equal
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -72,7 +73,7 @@ def _authorize():
     if not expected:
         return jsonify({"error": "admin_key_not_configured"}), 503
     supplied = request.headers.get("X-Nexus-Key", "")
-    if not (hmac.compare_digest(supplied, expected) or session.get("nexus_stock_logged_in") is True):
+    if not (secure_equal(supplied, expected) or session.get("nexus_stock_logged_in") is True):
         return jsonify({"error": "unauthorized"}), 401
     if not os.getenv("EVOTOR_TOKEN"):
         return jsonify({"error": "evotor_token_not_configured"}), 503
@@ -640,12 +641,12 @@ def dashboard_login():
     if request.method == "POST":
         expected = os.getenv("NEXUS_STOCK_ADMIN_KEY", "")
         supplied = request.form.get("key", "")
-        if expected and hmac.compare_digest(supplied, expected):
+        if expected and secure_equal(supplied, expected):
             session.clear()
             session["nexus_stock_logged_in"] = True
             session.permanent = True
             return redirect(url_for("dashboard"))
-        error = "Неверный ключ. Проверьте NEXUS_STOCK_ADMIN_KEY в Render."
+        error = "Неверный пароль (ключ доступа). Проверьте раскладку и попробуйте снова."
     return render_template_string(_DASHBOARD_TEMPLATE, title="Вход", login=True, error=error)
 
 

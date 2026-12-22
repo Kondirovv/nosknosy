@@ -1,0 +1,8 @@
+{
+  "name": "@zxing/library",
+  "version": "0.23.0",
+  "license": "Apache-2.0",
+  "source": "https://registry.npmjs.org/@zxing/library/-/library-0.23.0.tgz",
+  "integrity": "sha512-6fkkoFwP8CHxl6ugnPsj74PLJgX2iRv5zczGAyt5OBzQgxFhuhF0NCEc4t4OvSr8xAv2MRLlI0Iu9ZGDZQ2urA==",
+  "bundle_sha256": "3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6"
+}

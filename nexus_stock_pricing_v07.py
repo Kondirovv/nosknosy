@@ -551,3 +551,7 @@ def invoice_page():
 
 
 
+
+# Independent, disabled-by-default encrypted mobile cache; existing routes unchanged.
+from nexus_mobile_cloud import register as register_mobile_cloud
+register_mobile_cloud(app, v06._authenticated)

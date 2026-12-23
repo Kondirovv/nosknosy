@@ -1,6 +1,7 @@
 """Mobile V2 owner enrollment, independent authentication and encrypted-only cache.
 Public/private key generated on phone; server never receives owner password or private key.
 """
+from nexus_auth import secure_equal
 import base64,hashlib,hmac,json,os,secrets,time,threading
 from datetime import datetime,timezone
 from collections import deque
@@ -56,7 +57,7 @@ def owner_record(body):
     proof=b64(body['auth_proof'],32);salt=secrets.token_bytes(16)
     return {'v':2,'public':body['public'],'wrapped':body['wrapped'],'wrap_salt':body['wrap_salt'],'wrap_nonce':body['wrap_nonce'],'auth_salt':body['auth_salt'],'fingerprint':fp,'verify_salt':encode(salt),'verify_hash':verifier(proof,salt),'generation':secrets.token_hex(16),'created':int(time.time())}
 def valid_envelope(kind,e,fp,now):
-    if not isinstance(e,dict) or set(e)!={'v','kind','created','expires','fingerprint','nonce','wrapped_key','cipher'} or e['v']!=2 or e['kind']!=kind or not hmac.compare_digest(str(e['fingerprint']),fp):raise ValueError('wrong owner')
+    if not isinstance(e,dict) or set(e)!={'v','kind','created','expires','fingerprint','nonce','wrapped_key','cipher'} or e['v']!=2 or e['kind']!=kind or not secure_equal(str(e['fingerprint']),fp):raise ValueError('wrong owner')
     if type(e['created']) is not int or type(e['expires']) is not int or e['created']>now+30 or e['expires']<=now or not 0<e['expires']-e['created']<=TTL[kind]:raise ValueError('expired')
     b64(e['nonce'],12);b64(e['wrapped_key'],384,maxlen=600)
     if not 16<=len(b64(e['cipher'],maxlen=LIMIT[kind]*2))<=LIMIT[kind]:raise ValueError('size')
@@ -89,12 +90,12 @@ def register_v2(app,authenticate,command=redis_command):
     def admin_ok():return bool(strong_bootstrap() and authenticate())
     def admin_csrf():
         wanted=session.get('nexus_mobile_admin_csrf','');supplied=request.headers.get('X-CSRF-Token','')
-        return admin_ok() and bool(wanted) and hmac.compare_digest(wanted,supplied)
+        return admin_ok() and bool(wanted) and secure_equal(wanted,supplied)
     def get_owner():
         raw=command('GET',NS+'owner')
         if not raw:return None
         o=json.loads(raw)
-        if o.get('v')!=2 or not hmac.compare_digest(fingerprint(o['public']),o['fingerprint']):raise ValueError('invalid owner record')
+        if o.get('v')!=2 or not secure_equal(fingerprint(o['public']),o['fingerprint']):raise ValueError('invalid owner record')
         return o
     def has_mobile_cookie():
         t=request.cookies.get(COOKIE,'')
@@ -154,7 +155,7 @@ def register_v2(app,authenticate,command=redis_command):
             if attempts==1:command('EXPIRE',NS+'login-attempt',900)
             if attempts>5:return safe({'error':'try_later'},429)
             o=get_owner()
-            if not o or not hmac.compare_digest(verifier(proof,b64(o['verify_salt'],16)),o['verify_hash']):return safe({'error':'bad_password'},401)
+            if not o or not secure_equal(verifier(proof,b64(o['verify_salt'],16)),o['verify_hash']):return safe({'error':'bad_password'},401)
             command('DEL',NS+'login-attempt')
             old=get_session(o,False)
             if old:command('DEL',old[0])
@@ -182,7 +183,7 @@ def register_v2(app,authenticate,command=redis_command):
         if err:return err
         try:
             post_body();s=get_session(get_owner(),False) if has_mobile_cookie() else None
-            if s and not hmac.compare_digest(s[1]['csrf'],request.headers.get('X-CSRF-Token','')):return safe({'error':'forbidden'},403)
+            if s and not secure_equal(s[1]['csrf'],request.headers.get('X-CSRF-Token','')):return safe({'error':'forbidden'},403)
             if s:command('DEL',s[0])
             r=safe({'ok':True});r.delete_cookie(COOKIE,path='/mobile-cloud/',secure=True,httponly=True,samesite='Strict');return r
         except PermissionError:return safe({'error':'forbidden'},403)

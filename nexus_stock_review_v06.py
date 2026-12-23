@@ -7,6 +7,7 @@ writes human review notes to a separate private Supabase table. There are NO
 Evotor writes, even when a review is marked 'manually fixed'.
 """
 
+from nexus_auth import secure_equal
 import hmac
 import json
 import os
@@ -214,7 +215,7 @@ def review_item(product_id):
         abort(400)
     if request.method == 'POST':
         csrf = request.form.get('csrf','')
-        if not csrf or not hmac.compare_digest(csrf,session.get('nexus_review_csrf','')):
+        if not csrf or not secure_equal(csrf,session.get('nexus_review_csrf','')):
             abort(403)
         status=request.form.get('review_status','')
         note=request.form.get('note','')

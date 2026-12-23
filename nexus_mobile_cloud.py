@@ -1,4 +1,5 @@
 """Additive encrypted cache routes. No Evotor calls and no plaintext data at rest."""
+from nexus_auth import secure_equal
 import os, json, base64, hashlib, hmac, time, urllib.request, urllib.parse, threading
 from flask import request, jsonify, Response
 from datetime import datetime, timezone
@@ -70,7 +71,7 @@ def register(app,authenticate,command=redis_command):
         # Machine endpoint, not cookie-authenticated. Never accept browser-origin uploads.
         if not os.getenv('NEXUS_MOBILE_UPLOAD_SHA256') or request.headers.get('Origin') or request.headers.get('Sec-Fetch-Site'):return safe({'error':'forbidden'},403)
         auth=request.headers.get('Authorization','')
-        if not auth.startswith('Bearer ') or len(auth)>256 or not hmac.compare_digest(hashlib.sha256(auth[7:].encode()).hexdigest(),os.getenv('NEXUS_MOBILE_UPLOAD_SHA256','')):
+        if not auth.startswith('Bearer ') or len(auth)>256 or not secure_equal(hashlib.sha256(auth[7:].encode()).hexdigest(),os.getenv('NEXUS_MOBILE_UPLOAD_SHA256','')):
             return safe({'error':'forbidden'},403)
         if request.mimetype!='application/json' or request.content_length is None or not 0<request.content_length<=LIMIT[kind]*2:
             return safe({'error':'bad_body'},400)

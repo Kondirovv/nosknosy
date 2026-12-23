@@ -8,6 +8,7 @@ The application does not contain any API calls that create, modify, or delete
 products, documents, stock quantities, or prices in Evotor.
 """
 
+from nexus_auth import secure_equal
 import csv
 import hmac
 import io
@@ -36,7 +37,7 @@ def _authorize():
     if not expected:
         return jsonify({"error": "admin_key_not_configured"}), 503
     supplied = request.headers.get("X-Nexus-Key", "")
-    if not hmac.compare_digest(supplied, expected):
+    if not secure_equal(supplied, expected):
         return jsonify({"error": "unauthorized"}), 401
     if not os.getenv("EVOTOR_TOKEN"):
         return jsonify({"error": "evotor_token_not_configured"}), 503

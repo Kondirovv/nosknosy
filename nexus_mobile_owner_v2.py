@@ -13,6 +13,8 @@ NS='nexus:mobile-cloud:v2:'
 LIMIT={'live':400_000,'reports':2_000_000}
 TTL={'live':86400,'reports':172800}
 COOKIE='nexus_mobile_v2'
+SESSION_IDLE=48*3600
+SESSION_ABSOLUTE=7*86400
 def b64(value,n=None,maxlen=6000):
     if not isinstance(value,str) or len(value)>maxlen:raise ValueError('invalid length')
     data=base64.b64decode(value,validate=True)
@@ -107,10 +109,11 @@ def register_v2(app,authenticate,command=redis_command):
         raw=command('GET',key)
         if not raw:return None
         s=json.loads(raw);now=int(time.time())
-        if s['generation']!=owner['generation'] or now>=s['created']+28800 or now>=s['seen']+1200:
+        if s['generation']!=owner['generation'] or now>=s['created']+SESSION_ABSOLUTE or now>=s['seen']+SESSION_IDLE:
             command('DEL',key);return None
         if renew and now-s['seen']>=60:
-            s['seen']=now;command('SET',key,json.dumps(s,separators=(',',':')),'EX',min(1200,s['created']+28800-now))
+            s['seen']=now
+            if command('SET',key,json.dumps(s,separators=(',',':')),'XX','EX',min(SESSION_IDLE,s['created']+SESSION_ABSOLUTE-now))!='OK':return None
         return key,s
     @app.get('/mobile-cloud/v2/status')
     def mobile_v2_status():
@@ -161,9 +164,9 @@ def register_v2(app,authenticate,command=redis_command):
             if old:command('DEL',old[0])
             token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24);now=int(time.time())
             s={'generation':o['generation'],'created':now,'seen':now,'csrf':csrf}
-            if command('SET',NS+'session:'+hashlib.sha256(token.encode()).hexdigest(),json.dumps(s,separators=(',',':')),'EX',1200)!='OK':return safe({'error':'cache_unavailable'},503)
-            r=safe({k:o[k] for k in ('wrapped','wrap_salt','wrap_nonce','public','fingerprint')}|{'csrf':csrf})
-            r.set_cookie(COOKIE,token,max_age=28800,secure=True,httponly=True,samesite='Strict',path='/mobile-cloud/')
+            if command('SET',NS+'session:'+hashlib.sha256(token.encode()).hexdigest(),json.dumps(s,separators=(',',':')),'EX',SESSION_IDLE)!='OK':return safe({'error':'cache_unavailable'},503)
+            r=safe({k:o[k] for k in ('wrapped','wrap_salt','wrap_nonce','public','fingerprint')}|{'csrf':csrf,'created':now,'seen':now})
+            r.set_cookie(COOKIE,token,max_age=SESSION_ABSOLUTE,secure=True,httponly=True,samesite='Strict',path='/mobile-cloud/')
             return r
         except PermissionError:return safe({'error':'forbidden'},403)
         except (ValueError,TypeError,KeyError):return safe({'error':'bad_password'},401)
@@ -174,8 +177,12 @@ def register_v2(app,authenticate,command=redis_command):
         if err:return err
         if not has_mobile_cookie():return safe({'error':'login_required'},401)
         try:
-            s=get_session(get_owner())
-            return safe({'csrf':s[1]['csrf']}) if s else safe({'error':'login_required'},401)
+            owner=get_owner();s=get_session(owner)
+            if not s:return safe({'error':'login_required'},401)
+            record=s[1];r=safe({'csrf':record['csrf'],'fingerprint':owner['fingerprint'],'created':record['created'],'seen':record['seen']})
+            remaining=max(1,record['created']+SESSION_ABSOLUTE-int(time.time()))
+            r.set_cookie(COOKIE,request.cookies[COOKIE],max_age=remaining,secure=True,httponly=True,samesite='Strict',path='/mobile-cloud/')
+            return r
         except (OSError,ValueError,TypeError,KeyError):return safe({'error':'cache_unavailable'},503)
     @app.post('/mobile-cloud/v2/logout')
     def mobile_v2_logout():

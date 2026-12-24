@@ -1,11 +1,54 @@
 'use strict';
-// The owner password, proof, unwrapped private key and decrypted snapshots exist only in this page's memory.
+// Password/proof and decrypted snapshots are never persisted. A nonextractable key may be kept in IndexedDB, bound to a validated server session.
 const remoteNativeFetch=window.fetch.bind(window),remoteSubtle=()=>window.isSecureContext&&crypto.subtle;
 const remoteUtf8=s=>new TextEncoder().encode(s),remoteBase='/mobile-cloud/v2';
 let remotePrivate=null,remoteFingerprint=null,remoteSession=null,remoteEpoch=0,remoteStarted=0,remoteActivity=0,remoteCheck=0;
 let reportBundle=null,reportRead=0,liveBundle=null,liveRead=0,remoteCheckPending=false,remoteLoginPending=false,remoteEnrollPending=false;
 const response=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
 const remoteETags=new Map();
+const remoteDbName='nexus-mobile-device-session-v1',remoteMaxAge=7*86400,remoteIdle=48*3600;
+let remoteServerCreated=0,remoteServerSeen=0,remoteRestoreBusy=null,remoteForgetJob=Promise.resolve();
+function remoteDB(){
+ return new Promise((res,rej)=>{const r=indexedDB.open(remoteDbName,1);r.onupgradeneeded=()=>r.result.createObjectStore('device');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);r.onblocked=()=>rej(Error('blocked'))})
+}
+async function remoteDBOp(mode,fn){
+ const db=await remoteDB();try{return await new Promise((res,rej)=>{const t=db.transaction('device',mode),r=fn(t.objectStore('device'));t.oncomplete=()=>res(r.result);t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error)})}finally{db.close()}
+}
+function remoteForget(){remoteForgetJob=remoteForgetJob.catch(()=>{}).then(()=>remoteDBOp('readwrite',s=>s.delete('session'))).catch(()=>{});return remoteForgetJob}
+function remoteTimes(x,now=Math.floor(Date.now()/1000)){
+ return Number.isInteger(x?.created)&&Number.isInteger(x?.seen)&&x.created>0&&x.seen>=x.created&&x.seen<=now+30&&now-x.created<remoteMaxAge&&now-x.seen<remoteIdle
+}
+function remoteRecordValid(x){
+ try{return x?.v===1&&x.key instanceof CryptoKey&&x.key.type==='private'&&!x.key.extractable&&x.key.usages.length===1&&x.key.usages[0]==='decrypt'&&remoteKeyValid(x.key)&&/^[0-9a-f]{64}$/.test(x.fingerprint)&&typeof x.csrf==='string'&&!!x.csrf&&remoteTimes(x)}catch(e){return false}
+}
+async function remotePersist(){
+ const epoch=remoteEpoch,record={v:1,key:remotePrivate,csrf:remoteSession,fingerprint:remoteFingerprint,created:remoteServerCreated,seen:remoteServerSeen};
+ if(!remoteRecordValid(record))return false;
+ try{await remoteForgetJob;if(epoch!==remoteEpoch)return false;await remoteDBOp('readwrite',s=>s.put(record,'session'));return epoch===remoteEpoch}catch(e){return false}
+}
+function remotePendingLogout(){try{return localStorage.getItem('nexusMobileCloudLogoutPending')==='1'}catch(e){return false}}
+function remoteMatches(record,session){
+ return remoteTimes(session)&&session.csrf===record.csrf&&session.fingerprint===record.fingerprint&&session.created===record.created&&session.seen>=record.seen
+}
+async function remoteRestore(){
+ if(remotePrivate)return true;
+ if(remoteRestoreBusy)return remoteRestoreBusy;
+ const epoch=remoteEpoch;
+ const job=(async()=>{
+  if(!remoteSubtle()||!navigator.onLine||remotePendingLogout())return false;
+  await remoteForgetJob;let record;
+  try{record=await remoteDBOp('readonly',s=>s.get('session'))}catch(e){return false}
+  if(!record)return false;
+  if(!remoteRecordValid(record)){await remoteForget();return false}
+  let session;try{session=await remoteJSON('/session')}catch(e){if(e.status===401||e.status===403)await remoteForget();else throw e;return false}
+  if(epoch!==remoteEpoch||remotePendingLogout()||document.visibilityState==='hidden')return false;
+  if(!remoteMatches(record,session)){await remoteForget();return false}
+  remotePrivate=record.key;remoteSession=record.csrf;remoteFingerprint=record.fingerprint;remoteServerCreated=session.created;remoteServerSeen=session.seen;
+  remoteStarted=session.created*1000;remoteActivity=session.seen*1000;remoteCheck=Date.now();remoteShowFingerprint(remoteFingerprint);
+  await remotePersist();return epoch===remoteEpoch&&!!remotePrivate
+ })();
+ remoteRestoreBusy=job;try{return await job}finally{if(remoteRestoreBusy===job)remoteRestoreBusy=null}
+}
 const remoteHex=buf=>Array.from(new Uint8Array(buf),x=>x.toString(16).padStart(2,'0')).join('');
 function remoteB64(data){let s='';const a=new Uint8Array(data);for(let i=0;i<a.length;i+=8192)s+=String.fromCharCode(...a.subarray(i,i+8192));return btoa(s)}
 function remoteBytes(s,max,exact){
@@ -70,7 +113,10 @@ async function remoteUnlock(password,epoch){
   const pubKey=await crypto.subtle.importKey('spki',pub,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
   await remoteCheckPair(pubKey,priv);
   if(epoch!==remoteEpoch)throw Error('session ended');
-  remotePrivate=priv;remoteFingerprint=fingerprint;remoteSession=value.csrf;remoteStarted=remoteActivity=remoteCheck=Date.now();
+  if(!remoteTimes(value))throw Error('invalid session timestamps');
+  remotePrivate=priv;remoteFingerprint=fingerprint;remoteSession=value.csrf;remoteServerCreated=value.created;remoteServerSeen=value.seen;
+  remoteStarted=value.created*1000;remoteActivity=value.seen*1000;remoteCheck=Date.now();
+  await remotePersist();if(epoch!==remoteEpoch)throw Error('session ended');
   remoteShowFingerprint(fingerprint);return value.csrf
  }catch(e){if(typeof value?.csrf==='string')remoteAPI('/logout','POST',{},value.csrf).catch(()=>{});throw e}
 }
@@ -94,7 +140,7 @@ async function remoteGet(kind,epoch){
  const etag=r.headers.get('ETag');if(etag)remoteETags.set(kind,{etag,expires:e.expires,data:result});return result
 }
 function remoteClear(){
- remoteETags.clear();remoteEpoch++;remotePrivate=null;remoteFingerprint=null;remoteSession=null;reportBundle=null;liveBundle=null;reportRead=liveRead=remoteStarted=remoteActivity=remoteCheck=0
+ remoteETags.clear();remoteEpoch++;remotePrivate=null;remoteFingerprint=null;remoteSession=null;reportBundle=null;liveBundle=null;reportRead=liveRead=remoteStarted=remoteActivity=remoteCheck=remoteServerCreated=remoteServerSeen=0
 }
 function remoteClearApp(reason){
  try{
@@ -103,19 +149,19 @@ function remoteClearApp(reason){
  }catch(e){}
 }
 async function remoteLock(reason,notify=true){
- const csrf=remoteSession;remoteClear();remoteClearApp(reason);
+ const csrf=remoteSession;remoteClear();remoteClearApp(reason);await remoteForget();
  if(notify&&csrf)try{await remoteAPI('/logout','POST',{},csrf)}catch(e){}
 }
 function remoteExpired(now=Date.now()){
- return !!remotePrivate&&(now-remoteActivity>=1200000||now-remoteStarted>=28800000)
+ return !!remotePrivate&&(now-remoteServerSeen*1000>=remoteIdle*1000||now-remoteServerCreated*1000>=remoteMaxAge*1000)
 }
 async function remoteValidateSession(){
  if(remoteExpired()){await remoteLock('Сеанс заблокирован. Войдите снова.');return false}
  if(!remotePrivate)return false;
  if(Date.now()-remoteCheck<60000)return true;
  const epoch=remoteEpoch;
- try{const s=await remoteJSON('/session');if(epoch!==remoteEpoch)return false;if(s.csrf!==remoteSession){await remoteLock('Сеанс отозван. Войдите снова.',false);return false}remoteCheck=Date.now();return true}
- catch(e){if(e.status===401||e.status===403){if(epoch===remoteEpoch)await remoteLock('Сеанс отозван. Войдите снова.',false);return false}throw e}
+ try{const s=await remoteJSON('/session');if(epoch!==remoteEpoch)return false;if(!remoteMatches({csrf:remoteSession,fingerprint:remoteFingerprint,created:remoteServerCreated,seen:remoteServerSeen},s)){await remoteLock('Сеанс отозван. Войдите снова.',false);return false}remoteServerSeen=s.seen;remoteActivity=s.seen*1000;remoteCheck=Date.now();await remotePersist();return epoch===remoteEpoch&&!!remotePrivate}
+ catch(e){if(e.status===401||e.status===403){if(epoch===remoteEpoch)await remoteLock('Сеанс отозван. Войдите снова.',false);return false}if(epoch===remoteEpoch){remoteClear();remoteClearApp('');}throw e}
 }
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
@@ -125,20 +171,21 @@ async function cloudFetch(path,options={}){
   if(remoteLoginPending)return response({error:'login_busy'},429);
   remoteLoginPending=true;
   try{
-   const old=remoteSession;remoteClear();if(old)await remoteAPI('/logout','POST',{},old).catch(()=>{});
+   const old=remoteSession;remoteClear();await remoteForget();if(old)await remoteAPI('/logout','POST',{},old).catch(()=>{});
    const epoch=remoteEpoch,p=JSON.parse(options.body).password;
    return response({csrf:await remoteUnlock(p,epoch)})
   }finally{remoteLoginPending=false}
  }
  if(route==='/api/logout'&&method==='POST'){
-  const csrf=remoteSession||new Headers(options.headers).get('X-CSRF-Token');remoteClear();
+  const csrf=remoteSession||new Headers(options.headers).get('X-CSRF-Token');remoteClear();await remoteForget();
   if(!csrf)return response({error:'login_required'},401);
   const r=await remoteAPI('/logout','POST',{},csrf);return response({ok:r.ok},r.status===204?200:r.status)
  }
  if(route==='/api/session'&&!remotePrivate){
-  // Existing app startup never creates an unlocked session from a cookie. Only return CSRF for pending logout.
-  let pending=false;try{pending=localStorage.getItem('nexusMobileCloudLogoutPending')==='1'}catch(e){}
+  // A pending explicit logout always wins over automatic device restoration.
+  const pending=remotePendingLogout();
   if(pending){const r=await remoteAPI('/session');if(r.ok){const a=await r.json();return response({csrf:a.csrf})}if(r.status!==401)return response({error:'unavailable'},r.status)}
+  if(!pending&&await remoteRestore())return response({csrf:remoteSession});
   return response({error:'login_required'},401)
  }
  if(!remotePrivate||!await remoteValidateSession())return response({error:'login_required'},401);
@@ -215,7 +262,7 @@ function remoteInitSetup(){
   }catch(e){remoteStatusText('Настройка не завершена. Проверьте вход владельца и подключение.')}
   finally{p=again='';button.disabled=false;remoteEnrollPending=false}
  };
- document.getElementById('logout').addEventListener('click',remoteClear,{capture:true});
+ document.getElementById('logout').addEventListener('click',()=>{remoteClear();remoteForget()},{capture:true});
  document.getElementById('ownerRevoke').onclick=()=>remoteAdminAction('revoke');document.getElementById('ownerReset').onclick=()=>remoteAdminAction('reset');
  document.getElementById('ownerRetry').onclick=remoteRefreshSetup;
  remoteRefreshSetup()
@@ -243,6 +290,15 @@ async function remoteTick(){
  remoteCheckPending=true;try{await remoteValidateSession()}catch(e){}finally{remoteCheckPending=false}
 }
 document.addEventListener('DOMContentLoaded',remoteInitSetup);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')remoteTick()});
-setInterval(remoteTick,15000);
-window.addEventListener('pagehide',()=>{remoteClear();remoteClearApp('');remoteOfflineStarted=remoteOfflineActivity=0});
+async function remoteResume(){
+ if(document.visibilityState==='hidden'||remotePendingLogout()||typeof view==='undefined'||view.offline)return;
+ if(view.authenticated&&remotePrivate){remoteCheck=0;remoteTick();return}
+ try{if(!await remoteRestore())return;view.epoch++;cache.clear();view.current=null;view.authenticated=true;view.offline=false;view.csrf=remoteSession;showApp();drawNav();load(true)}catch(e){}
+}
+function remoteSleep(){remoteClear();remoteClearApp('');remoteOfflineStarted=remoteOfflineActivity=0}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')remoteResume();else remoteSleep()});
+window.addEventListener('pageshow',e=>{if(e.persisted)remoteResume()});
+window.addEventListener('online',remoteResume);
+window.addEventListener('offline',()=>{if(remotePrivate)remoteSleep()});
+setInterval(()=>{if(!remotePrivate&&document.visibilityState==='visible'&&!remotePendingLogout()&&!(typeof view!=='undefined'&&view.offline))remoteResume();else remoteTick()},15000);
+window.addEventListener('pagehide',remoteSleep);

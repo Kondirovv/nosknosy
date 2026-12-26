@@ -1,4 +1,4 @@
-const CACHE='nexus-mobile-cloud-public-shell-v3',PUBLIC=['/mobile-cloud/','/mobile-cloud/app.css','/mobile-cloud/app.js','/mobile-cloud/cloud_adapter.js','/mobile-cloud/zxing.min.js','/mobile-cloud/zxing-license.txt','/mobile-cloud/manifest.webmanifest','/mobile-cloud/icon-192.png','/mobile-cloud/icon-512.png'];
+const CACHE='nexus-mobile-cloud-public-shell-v4-crm',PUBLIC=['/mobile-cloud/','/mobile-cloud/app.css','/mobile-cloud/app.js','/mobile-cloud/cloud_adapter.js','/mobile-cloud/zxing.min.js','/mobile-cloud/zxing-license.txt','/mobile-cloud/manifest.webmanifest','/mobile-cloud/icon-192.png','/mobile-cloud/icon-512.png'];
 self.addEventListener('install',e=>{e.waitUntil((async()=>{const c=await caches.open(CACHE);await c.addAll(PUBLIC);await self.skipWaiting()})())});
 self.addEventListener('activate',e=>{e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('nexus-mobile-cloud-public-shell-')&&k!==CACHE)await caches.delete(k);await self.clients.claim()})())});
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||u.search||!PUBLIC.includes(u.pathname))return;

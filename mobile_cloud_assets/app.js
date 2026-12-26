@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id),cache=new Map(),view={tab:'live',csrf:null,authenticated:false,offline:false,page:1,query:'',epoch:0,current:null};
-const names={live:'Сегодня',catalog:'Остатки',prices:'Цены',purchases:'Закупки',finance:'Финансы',packing:'Фасовка',bonus:'ЭвоБонус',smart:'Smart Pricing'};
+const names={live:'Сегодня',catalog:'Остатки',prices:'Цены',purchases:'Закупки',finance:'Финансы',packing:'Фасовка',bonus:'ЭвоБонус',smart:'Smart Pricing',crm:'Nexus CRM',crm_baskets:'Совместные покупки',crm_demand:'Спрос',crm_notifications:'Рассылки и бронь'};
 const rub=v=>v==null?'—':new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(v)+' ₽';
 const num=v=>v==null?'—':new Intl.NumberFormat('ru-RU',{maximumFractionDigits:3}).format(v);
 const str=v=>v===null||v===undefined||v===''?'—':Array.isArray(v)?v.join(', '):String(v);
@@ -57,10 +57,18 @@ $('unlockForm').onsubmit=async e=>{
 function endpoint(){const q=new URLSearchParams({q:view.query,page:String(view.page)});return view.tab==='live'?'/api/live':view.tab==='catalog'?'/api/catalog?'+q:'/api/report/'+view.tab+'?'+q}
 function findCache(path){if(cache.has(path))return cache.get(path);if(view.offline){const prefix=path.split('?')[0];return [...cache].reverse().find(([k])=>k.split('?')[0]===prefix)?.[1]}return undefined}
 function showApp(){$('login').hidden=true;$('app').hidden=false;$('logout').hidden=false;$('offlineSettings').hidden=view.offline;$('refresh').disabled=view.offline;$('scan').disabled=false}
-function drawNav(){$('tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.tab===view.tab)))}
+function drawNav(){$('tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.tab===view.tab||(b.dataset.tab==='crm'&&view.tab.startsWith('crm_')))))}
 function showLogin(){$('login').hidden=false;$('app').hidden=true;$('logout').hidden=true;$('content').replaceChildren();$('password').value='';$('hint').textContent='';$('more').hidden=true;$('prev').hidden=true;stopCamera()}
 function fresh(data,entry){const ms=Date.parse(data.last_sync||data.as_of||'');const stale=!navigator.onLine||view.offline||!Number.isFinite(ms)||(view.tab==='live'&&Date.now()-ms>5*60000);
  status((view.offline?'ОФЛАЙН · ':!navigator.onLine?'Нет связи · ':stale?'Снимок не свежий · ':'Снимок · ')+fmt(data.last_sync||data.as_of)+' МСК'+(data.error?' · последний опрос не завершён':''),stale||!!data.error)}
+const crmTabs=['crm','crm_baskets','crm_demand','crm_notifications'];
+function crmMenu(root){
+ const menu=node('div');menu.className='crm-subnav';
+ for(const key of crmTabs){
+  const b=node('button',key==='crm'?'Обзор':names[key]);b.type='button';b.setAttribute('aria-current',String(view.tab===key));b.onclick=()=>{stopCamera();view.tab=key;view.query='';view.page=1;$('search').value='';drawNav();load()};menu.append(b)
+ }root.append(menu,node('p','Аналитика по обезличенным чекам. Рассылки и бронирование пока не активны.','warn'))
+}
+function crmPending(){const root=$('content');root.replaceChildren();$('more').hidden=true;$('prev').hidden=true;crmMenu(root);root.append(node('h2',names[view.tab]),node('p','Отчёт пока недоступен. Данные CRM появятся после успешного обновления снимка.','warn'));status('CRM: ожидается обновление данных.',true)}
 let fetchSeq=0;
 async function load(force=false){
  const path=endpoint(),epoch=view.epoch,seq=++fetchSeq,existing=findCache(path);
@@ -76,11 +84,12 @@ async function load(force=false){
  if(r.status!==304){if(!r.ok)throw new Error('request');entry={data:await r.json(),at:Date.now(),etag:r.headers.get('ETag')}}
  if(epoch!==view.epoch||seq!==fetchSeq||!entry)return;
  if(cache.size>=100&&!cache.has(path))cache.delete(cache.keys().next().value);cache.set(path,entry);view.current=entry;render(entry.data);fresh(entry.data,entry);if(view.tab==='live')loadAlerts(epoch,seq)
- }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;if(existing){render(existing.data);status('Связь недоступна · последний снимок '+fmt(existing.data.last_sync||existing.data.as_of),true)}else{$('content').textContent='Не удалось загрузить раздел.';status('Нет связи с локальной системой.',true)}}
+ }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;if(existing){render(existing.data);status('Связь недоступна · последний снимок '+fmt(existing.data.last_sync||existing.data.as_of),true)}else if(crmTabs.includes(view.tab)){crmPending()}else{$('content').textContent='Не удалось загрузить раздел.';status('Нет связи с локальной системой.',true)}}
 }
 function render(data){
  const root=$('content');root.replaceChildren();$('more').hidden=true;$('prev').hidden=true;
  if(view.tab==='live'){live(root,data);return}
+ if(crmTabs.includes(view.tab))crmMenu(root);
  const isCat=view.tab==='catalog',items=data[isCat?'items':'rows']||[];
  let selected=items;
  if(view.offline&&view.query)selected=items.filter(x=>JSON.stringify(x).toLowerCase().includes(view.query.toLowerCase()));

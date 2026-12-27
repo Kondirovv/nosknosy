@@ -58,9 +58,32 @@ function endpoint(){const q=new URLSearchParams({q:view.query,page:String(view.p
 function findCache(path){if(cache.has(path))return cache.get(path);if(view.offline){const prefix=path.split('?')[0];return [...cache].reverse().find(([k])=>k.split('?')[0]===prefix)?.[1]}return undefined}
 function showApp(){$('login').hidden=true;$('app').hidden=false;$('logout').hidden=false;$('offlineSettings').hidden=view.offline;$('refresh').disabled=view.offline;$('scan').disabled=false}
 function drawNav(){$('tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.tab===view.tab||(b.dataset.tab==='crm'&&view.tab.startsWith('crm_')))))}
-function showLogin(){$('login').hidden=false;$('app').hidden=true;$('logout').hidden=true;$('content').replaceChildren();$('password').value='';$('hint').textContent='';$('more').hidden=true;$('prev').hidden=true;stopCamera()}
-function fresh(data,entry){const ms=Date.parse(data.last_sync||data.as_of||'');const stale=!navigator.onLine||view.offline||!Number.isFinite(ms)||(view.tab==='live'&&Date.now()-ms>5*60000);
- status((view.offline?'ОФЛАЙН · ':!navigator.onLine?'Нет связи · ':stale?'Снимок не свежий · ':'Снимок · ')+fmt(data.last_sync||data.as_of)+' МСК'+(data.error?' · последний опрос не завершён':''),stale||!!data.error)}
+function showLogin(){loadingPath=null;retryFailures=0;retryAt=0;freshnessData=null;freshnessFailed=false;freshnessPath=null;$('login').hidden=false;$('app').hidden=true;$('logout').hidden=true;$('content').replaceChildren();$('password').value='';$('hint').textContent='';$('more').hidden=true;$('prev').hidden=true;stopCamera()}
+// Data age is derived from the source snapshot, never from a browser fetch time.
+function freshnessState(data,{tab='live',now=Date.now(),online=true,offline=false,failed=false}={}){
+ const stamp=data?.last_sync||data?.as_of||null,ms=Date.parse(stamp||'');
+ const valid=Number.isFinite(ms)&&ms<=now+60000;
+ const result=(state,label)=>({state,label,stamp:valid?stamp:null,age:valid?Math.max(0,Math.floor((now-ms)/60000)):null});
+ if(offline||!online)return result('offline','Нет связи · данные не обновляются');
+ if(failed||data?.error)return result('error','Последнее обновление не удалось');
+ if(!valid)return result('unknown','Актуальность не подтверждена');
+ if(tab!=='live')return now-ms>24*3600000?result('stale','Снимок старше 24 часов'):result('fresh','Снимок не старше 24 часов');
+ const msk=new Date(now+3*3600000),hour=msk.getUTCHours();
+ if(hour>=10&&hour<21)return now-ms>5*60000?result('stale','Данные отстают более чем на 5 минут'):result('fresh','Обновлено недавно');
+ const expected=Date.UTC(msk.getUTCFullYear(),msk.getUTCMonth(),msk.getUTCDate()-(hour<10?1:0),18);
+ if(ms<expected-5*60000)return result('stale','Нет снимка к концу рабочего дня');
+ return result('closed','Вне графика обновления 10:00–21:00 МСК');
+}
+let freshnessData=null,freshnessFailed=false,freshnessPath=null;
+function paintFreshness(){
+ const el=$('freshness');if(!el)return;
+ const st=freshnessState(freshnessData,{tab:view.tab,online:navigator.onLine,offline:view.offline,failed:freshnessFailed});
+ const suffix=st.stamp?' · Последняя синхронизация: '+fmt(st.stamp)+' МСК · '+(st.age>=1440?Math.floor(st.age/1440)+' д. '+Math.floor(st.age%1440/60)+' ч.':st.age>=60?Math.floor(st.age/60)+' ч. '+st.age%60+' мин.':st.age+' мин. назад'):' · Время последней синхронизации неизвестно';
+ const msg=st.label+suffix;if(el.textContent!==msg)el.textContent=msg;
+ el.dataset.state=st.state;
+}
+function fresh(data,entry,failed=false){freshnessData=data;freshnessFailed=failed;paintFreshness();
+ const st=freshnessState(data,{tab:view.tab,online:navigator.onLine,offline:view.offline,failed});status(st.label+(st.stamp?' · '+fmt(st.stamp)+' МСК':''),!['fresh','closed'].includes(st.state))}
 const crmTabs=['crm','crm_baskets','crm_demand','crm_notifications'];
 function crmMenu(root){
  const menu=node('div');menu.className='crm-subnav';
@@ -69,22 +92,25 @@ function crmMenu(root){
  }root.append(menu,node('p','Аналитика по обезличенным чекам. Рассылки и бронирование пока не активны.','warn'))
 }
 function crmPending(){const root=$('content');root.replaceChildren();$('more').hidden=true;$('prev').hidden=true;crmMenu(root);root.append(node('h2',names[view.tab]),node('p','Отчёт пока недоступен. Данные CRM появятся после успешного обновления снимка.','warn'));status('CRM: ожидается обновление данных.',true)}
-let fetchSeq=0;
+let fetchSeq=0,loadingPath=null,retryFailures=0,retryAt=0;
+function retryVisible(){if(document.visibilityState!=='visible'||!view.authenticated||view.offline||!navigator.onLine||loadingPath!==null)return;if(freshnessFailed&&Date.now()>=retryAt)load(true)}
 async function load(force=false){
- const path=endpoint(),epoch=view.epoch,seq=++fetchSeq,existing=findCache(path);
- if(view.offline||!navigator.onLine){if(existing){render(existing.data);fresh(existing.data,existing)}else{$('content').textContent='Этот раздел не был сохранён офлайн.';status('Нет связи или сохранённого раздела.',true)}return}
+ const path=endpoint();if(loadingPath===path)return;loadingPath=null;const epoch=view.epoch,seq=++fetchSeq,existing=findCache(path);
+ if(path!==freshnessPath){freshnessPath=path;freshnessData=existing?.data||null;freshnessFailed=false;retryFailures=0;retryAt=0;paintFreshness()}
+ if(view.offline||!navigator.onLine){if(existing){render(existing.data);fresh(existing.data,existing,true)}else{$('content').textContent='Этот раздел не был сохранён офлайн.';fresh(null,null,true);status('Нет связи или сохранённого раздела.',true)}return}
  if(!view.authenticated)return;
- if(existing&&!force&&view.tab!=='live'){render(existing.data);fresh(existing.data,existing);return}
+ if(existing&&!force&&view.tab!=='live'&&Date.now()-existing.at<120000&&!freshnessFailed){render(existing.data);fresh(existing.data,existing);return}
+ loadingPath=path;
  try{
  const headers={};if(existing?.etag)headers['If-None-Match']=existing.etag;
  const r=await cloudFetch(path,{credentials:'same-origin',headers,cache:'no-store',redirect:'error'});
  if(epoch!==view.epoch||seq!==fetchSeq)return;
  if(r.status===401){view.authenticated=false;cache.clear();view.current=null;showLogin();status('Сессия истекла. Войдите заново.',true);return}
  let entry=existing;
- if(r.status!==304){if(!r.ok)throw new Error('request');entry={data:await r.json(),at:Date.now(),etag:r.headers.get('ETag')}}
+ if(r.status!==304){if(!r.ok)throw Object.assign(new Error('request'),{status:r.status});entry={data:await r.json(),at:Date.now(),etag:r.headers.get('ETag')}}
  if(epoch!==view.epoch||seq!==fetchSeq||!entry)return;
- if(cache.size>=100&&!cache.has(path))cache.delete(cache.keys().next().value);cache.set(path,entry);view.current=entry;render(entry.data);fresh(entry.data,entry);if(view.tab==='live')loadAlerts(epoch,seq)
- }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;if(existing){render(existing.data);status('Связь недоступна · последний снимок '+fmt(existing.data.last_sync||existing.data.as_of),true)}else if(crmTabs.includes(view.tab)){crmPending()}else{$('content').textContent='Не удалось загрузить раздел.';status('Нет связи с локальной системой.',true)}}
+ if(cache.size>=100&&!cache.has(path))cache.delete(cache.keys().next().value);cache.set(path,entry);view.current=entry;retryFailures=0;retryAt=0;render(entry.data);fresh(entry.data,entry);if(view.tab==='live')loadAlerts(epoch,seq)
+ }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;retryFailures=Math.min(5,retryFailures+1);retryAt=Date.now()+Math.min(300000,30000*2**(retryFailures-1));if(existing){render(existing.data);fresh(existing.data,existing,true)}else{fresh(null,null,true);if(crmTabs.includes(view.tab)){crmPending()}else $('content').textContent=err.status===503?'Снимок недоступен. Возможно, данные с компьютера магазина ещё не поступили в облако или истекли.':'Не удалось загрузить раздел.';status('Повторим автоматически; данные пока не подтверждены.',true)}}finally{if(seq===fetchSeq)loadingPath=null}
 }
 function render(data){
  const root=$('content');root.replaceChildren();$('more').hidden=true;$('prev').hidden=true;
@@ -197,10 +223,12 @@ $('scan').onclick=async()=>{
  }catch(err){stopCamera();$('hint').textContent='Не удалось получить доступ к камере. Введите код вручную.';$('search').focus()}
 };
 window.addEventListener('pagehide',stopCamera);
-window.addEventListener('offline',()=>{if(view.authenticated||view.offline){status('Нет связи · последняя локальная информация не обновляется.',true);stopCamera()}});
-window.addEventListener('online',()=>{if(view.authenticated&&!view.offline)load(true)});
+window.addEventListener('offline',()=>{if(view.authenticated||view.offline){status('Нет связи · последняя локальная информация не обновляется.',true);paintFreshness();stopCamera()}});
+window.addEventListener('online',()=>{retryFailures=0;retryAt=0;paintFreshness();if(view.authenticated&&!view.offline)load(true)});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible')stopCamera();if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&view.tab==='live')load(true)});
-setInterval(()=>{if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&view.tab==='live')load(true)},120000);
+setInterval(()=>{if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&!freshnessFailed&&view.tab==='live')load(true)},120000);
+setInterval(retryVisible,30000);
+setInterval(paintFreshness,60000);
 async function start(){
  if('serviceWorker' in navigator){navigator.serviceWorker.register('/mobile-cloud/sw.js').catch(()=>{})}
  try{const r=await xhr('/api/session');if(!r.ok)throw new Error('session');const s=await r.json();

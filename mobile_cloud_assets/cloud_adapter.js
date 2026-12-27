@@ -66,7 +66,9 @@ async function remoteDerive(p,salt,proof=false){
 }
 async function remoteAPI(route,method='GET',body,csrf,headers={}){
  const h={...headers};if(method==='POST'){h['Content-Type']='application/json';h['X-Nexus-Request']='1';if(csrf)h['X-CSRF-Token']=csrf}
- return remoteNativeFetch(remoteBase+route,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',redirect:'error'})
+ const options={method,headers:h,body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',redirect:'error'};
+ if(method==='GET'&&typeof AbortController==='function'){const c=new AbortController(),t=setTimeout(()=>c.abort(),30000);try{return await remoteNativeFetch(remoteBase+route,{...options,signal:c.signal})}finally{clearTimeout(t)}}
+ return remoteNativeFetch(remoteBase+route,options)
 }
 function remoteError(status){return Object.assign(Error('request failed'),{status})}
 async function remoteJSON(route,method='GET',body,csrf){
@@ -161,7 +163,9 @@ async function remoteValidateSession(){
  if(Date.now()-remoteCheck<60000)return true;
  const epoch=remoteEpoch;
  try{const s=await remoteJSON('/session');if(epoch!==remoteEpoch)return false;if(!remoteMatches({csrf:remoteSession,fingerprint:remoteFingerprint,created:remoteServerCreated,seen:remoteServerSeen},s)){await remoteLock('Сеанс отозван. Войдите снова.',false);return false}remoteServerSeen=s.seen;remoteActivity=s.seen*1000;remoteCheck=Date.now();await remotePersist();return epoch===remoteEpoch&&!!remotePrivate}
- catch(e){if(e.status===401||e.status===403){if(epoch===remoteEpoch)await remoteLock('Сеанс отозван. Войдите снова.',false);return false}if(epoch===remoteEpoch){remoteClear();remoteClearApp('');}throw e}
+ catch(e){if(e.status===401||e.status===403){if(epoch===remoteEpoch)await remoteLock('Сеанс отозван. Войдите снова.',false);return false}// Transient transport errors do not revoke an already validated, visible session.
+  // No new data is read until session validation succeeds; expiry/401/403 still lock.
+  throw e}
 }
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
@@ -282,7 +286,7 @@ async function remoteTick(){
    remoteETags.delete(kind);
    if(kind==='live'){liveBundle=null;liveRead=0}else{reportBundle=null;reportRead=0}
    try{for(const key of [...cache.keys()]){if((kind==='live')===key.startsWith('/api/live'))cache.delete(key)}
-    if((kind==='live')===(view.tab==='live')){view.epoch++;view.current=null;document.getElementById('content').replaceChildren();status('Срок действия снимка истёк. Обновите данные.',true)}
+    if((kind==='live')===(view.tab==='live')){view.epoch++;view.current=null;document.getElementById('content').replaceChildren();fresh(null,null,true);status('Срок действия снимка истёк. Обновите данные.',true)}
    }catch(e){}
   }
  }
@@ -299,6 +303,6 @@ function remoteSleep(){remoteClear();remoteClearApp('');remoteOfflineStarted=rem
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')remoteResume();else remoteSleep()});
 window.addEventListener('pageshow',e=>{if(e.persisted)remoteResume()});
 window.addEventListener('online',remoteResume);
-window.addEventListener('offline',()=>{if(remotePrivate)remoteSleep()});
+window.addEventListener('offline',()=>{if(remotePrivate&&(document.visibilityState!=='visible'||remoteExpired()))remoteSleep()});
 setInterval(()=>{if(!remotePrivate&&document.visibilityState==='visible'&&!remotePendingLogout()&&!(typeof view!=='undefined'&&view.offline))remoteResume();else remoteTick()},15000);
 window.addEventListener('pagehide',remoteSleep);

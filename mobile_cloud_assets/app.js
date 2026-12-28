@@ -61,12 +61,18 @@ function drawNav(){$('tabs').querySelectorAll('button').forEach(b=>b.setAttribut
 function showLogin(){loadingPath=null;retryFailures=0;retryAt=0;freshnessData=null;freshnessFailed=false;freshnessPath=null;$('login').hidden=false;$('app').hidden=true;$('logout').hidden=true;$('content').replaceChildren();$('password').value='';$('hint').textContent='';$('more').hidden=true;$('prev').hidden=true;stopCamera()}
 // Data age is derived from the source snapshot, never from a browser fetch time.
 function freshnessState(data,{tab='live',now=Date.now(),online=true,offline=false,failed=false}={}){
- const stamp=data?.last_sync||data?.as_of||null,ms=Date.parse(stamp||'');
+ const catalogOverlay=tab==='catalog'&&['overlay','partial_overlay'].includes(data?.stock_source);
+ const stamp=(catalogOverlay?data?.stock_as_of:null)||data?.last_sync||data?.as_of||null,ms=Date.parse(stamp||'');
  const valid=Number.isFinite(ms)&&ms<=now+60000;
  const result=(state,label)=>({state,label,stamp:valid?stamp:null,age:valid?Math.max(0,Math.floor((now-ms)/60000)):null});
  if(offline||!online)return result('offline','Нет связи · данные не обновляются');
  if(failed||data?.error)return result('error','Последнее обновление не удалось');
  if(!valid)return result('unknown','Актуальность не подтверждена');
+ if(tab==='catalog'){
+  if(!catalogOverlay)return result('stale','Оперативный остаток не подтверждён · показан полный снимок');
+  if(data.stock_source==='partial_overlay')return result('stale',now-ms>7*60000?'Частичное обновление устарело':'Частично актуально · проверено изменений '+str(data.stock_changes)+', пропущено '+str(data.stock_omitted_total));
+  return now-ms>7*60000?result('stale','Остатки не подтверждены за последние 7 минут'):result('fresh','Остатки по облаку Эвотор · изменения до 2 мин, при неизменности контроль до 6 мин')
+ }
  if(tab!=='live')return now-ms>24*3600000?result('stale','Снимок старше 24 часов'):result('fresh','Снимок не старше 24 часов');
  const msk=new Date(now+3*3600000),hour=msk.getUTCHours();
  if(hour>=10&&hour<21)return now-ms>5*60000?result('stale','Данные отстают более чем на 5 минут'):result('fresh','Обновлено недавно');
@@ -119,10 +125,15 @@ function render(data){
  const isCat=view.tab==='catalog',items=data[isCat?'items':'rows']||[];
  let selected=items;
  if(view.offline&&view.query)selected=items.filter(x=>JSON.stringify(x).toLowerCase().includes(view.query.toLowerCase()));
- root.append(node('h2',names[view.tab]),node('p','Снимок: '+fmt(data.as_of)+' МСК · '+str(data.total)+' позиций'+(data.simulation_only?' · только моделирование':'')));
+ root.append(node('h2',names[view.tab]),node('p','Полный снимок: '+fmt(data.as_of)+' МСК · '+str(data.total)+' позиций'+(data.simulation_only?' · только моделирование':'')));
+ if(isCat){
+  if(data.stock_source==='overlay')root.append(node('p','Количество по облаку Эвотор: '+fmt(data.stock_as_of)+' МСК. Изменения проверяются каждые 2 мин; без изменений контрольный снимок до 6 мин. Цены и карточки из полного снимка.','ok'));
+  else if(data.stock_source==='partial_overlay')root.append(node('p','Частично обновлено: '+str(data.stock_changes)+' изменений · '+fmt(data.stock_as_of)+' МСК. Пропущено '+str(data.stock_omitted_total)+' позиций, в том числе новых '+str(data.stock_omitted?.new)+' (появятся после полной синхронизации). Остальные остатки из полного снимка; цены и карточки не обновлены.','warn'));
+  else root.append(node('p','Оперативный остаток недоступен. Показаны данные полного снимка.','warn'))
+ }
  if(view.offline)root.append(node('p','Доступна только сохранённая страница.', 'warn'));
  if(isCat){
- selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток по снимку':num(r.quantity)+' '+str(r.measure_name),'Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'В продаже':r.allow_to_sell?'Да':'Нет'})))
+ selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'В продаже':r.allow_to_sell?'Да':'Нет'})))
  }else{
  selected.forEach(r=>{const obj={};(data.headers||[]).forEach((h,i)=>obj[h]=str(r[i]));root.append(card([r[0],r[1],r[2]].filter(Boolean).join(' · '),obj))})
  }
@@ -225,8 +236,8 @@ $('scan').onclick=async()=>{
 window.addEventListener('pagehide',stopCamera);
 window.addEventListener('offline',()=>{if(view.authenticated||view.offline){status('Нет связи · последняя локальная информация не обновляется.',true);paintFreshness();stopCamera()}});
 window.addEventListener('online',()=>{retryFailures=0;retryAt=0;paintFreshness();if(view.authenticated&&!view.offline)load(true)});
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible')stopCamera();if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&view.tab==='live')load(true)});
-setInterval(()=>{if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&!freshnessFailed&&view.tab==='live')load(true)},120000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible')stopCamera();if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&['live','catalog'].includes(view.tab))load(true)});
+setInterval(()=>{if(document.visibilityState==='visible'&&view.authenticated&&!view.offline&&!freshnessFailed&&['live','catalog'].includes(view.tab))load(true)},120000);
 setInterval(retryVisible,30000);
 setInterval(paintFreshness,60000);
 async function start(){

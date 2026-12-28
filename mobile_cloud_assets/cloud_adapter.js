@@ -167,6 +167,47 @@ async function remoteValidateSession(){
   // No new data is read until session validation succeeds; expiry/401/403 still lock.
   throw e}
 }
+// Pure overlay contract. The encrypted v2 cache and session checks remain unchanged.
+async function applyStockOverlay(catalog,overlay,now=Date.now(),reportedFull=null){
+ const base=catalog?.as_of||null;
+ const fallback=(reason)=>catalog&&Array.isArray(catalog.items)?{...catalog,stock_source:'full_snapshot',stock_status:reason,stock_as_of:null}:catalog;
+ try{
+  if(!catalog||!Array.isArray(catalog.items)||!overlay||overlay.v!==1)return fallback('unavailable');
+  const partial=overlay.status==='partial';
+  if(overlay.status!=='current'&&!partial)return fallback(typeof overlay.status==='string'?overlay.status:'unavailable');
+  let omitted=null,totalOmitted=0;
+  if(partial){
+   const keys=['ambiguous','new','identity','unverified','special'];
+   if(!overlay.omitted||Object.keys(overlay.omitted).length!==keys.length||keys.some(k=>!Number.isInteger(overlay.omitted[k])||overlay.omitted[k]<0||overlay.omitted[k]>100000))return fallback('invalid');
+   omitted=Object.fromEntries(keys.map(k=>[k,overlay.omitted[k]]));
+   totalOmitted=keys.reduce((sum,k)=>sum+omitted[k],0);
+   if(totalOmitted<1||!overlay.changes?.length)return fallback('invalid')
+  }
+  if(overlay.base!==base||overlay.count!==catalog.items.length||!reportedFull||overlay.reports_full_sync!==reportedFull||!Number.isFinite(Date.parse(reportedFull)))return fallback('epoch_mismatch');
+  const stamp=Date.parse(overlay.stock_as_of||'');
+  if(!Number.isFinite(stamp)||stamp>now||now-stamp>420000)return fallback('stale');
+  if(!/^[a-f0-9]{64}$/.test(overlay.identity_sha256||'')||!Array.isArray(overlay.changes)||overlay.changes.length>100)return fallback('invalid');
+  const ident=catalog.items.map(x=>{
+    const checked=v=>{if(v==null)return '';if(typeof v!=='string')throw Error('bad identity');return v};
+    return [checked(x.code),checked(x.name),checked(x.measure_name),x.allow_to_sell===true]
+  });
+  const sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(ident))))).map(x=>x.toString(16).padStart(2,'0')).join('');
+  if(sha!==overlay.identity_sha256)return fallback('epoch_mismatch');
+  const counts=new Map(),updates=new Map();
+  for(const x of catalog.items){
+   const code=x.code||'';counts.set(code,(counts.get(code)||0)+1)
+  }
+  for(const r of overlay.changes){
+   if(!Array.isArray(r)||r.length!==2||typeof r[0]!=='string'||r[0].length<1||r[0].length>25||/[\x00-\x1f\x7f]/.test(r[0])||counts.get(r[0])!==1||updates.has(r[0])||!(r[1]===null||typeof r[1]==='number'&&Number.isFinite(r[1])))return fallback('incomplete');
+   if(r[1]!==null&&catalog.items.find(x=>x.code===r[0])?.allow_to_sell!==true)return fallback('incomplete');
+   updates.set(r[0],r[1])
+  }
+  // Apply once to an unmodified full catalogue. Quantity is absolute, not a sales delta.
+  const items=catalog.items.flatMap(x=>!updates.has(x.code)?[{...x,stock_row_source:partial?'full_snapshot':'overlay_verified'}]:updates.get(x.code)===null?[]:[{...x,quantity:updates.get(x.code),stock_row_source:'overlay_verified'}]);
+  return {...catalog,items,stock_source:partial?'partial_overlay':'overlay',stock_status:partial?'partial':'current',stock_as_of:overlay.stock_as_of,...(partial?{stock_omitted:omitted,stock_omitted_total:totalOmitted,stock_changes:updates.size}:{})};
+ }catch(e){return fallback('invalid')}
+}
+
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
  if(u.origin!==location.origin||!route.startsWith('/api/'))throw Error('unsupported route');
@@ -201,7 +242,15 @@ async function cloudFetch(path,options={}){
   if(route==='/api/live')data=liveBundle.live;else data=liveBundle.alerts
  }else{
   const cached=remoteETags.get('reports');if(!reportBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',epoch);reportRead=Date.now()}
-  if(route==='/api/catalog')data=reportBundle.catalog;
+  if(route==='/api/catalog'){
+    let overlay=null;
+    try{
+     const cachedLive=remoteETags.get('live');
+     if(!liveBundle||!cachedLive||cachedLive.expires*1000<=Date.now()||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',epoch);liveRead=Date.now()}
+     overlay=liveBundle?.stock_overlay||null
+    }catch(e){if(e.status===401||e.status===403)throw e}
+    data=await applyStockOverlay(reportBundle.catalog,overlay,Date.now(),reportBundle.stock_overlay_version===1?reportBundle.reports_full_sync:null)
+   }
   else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
   if(data){
    const k=route==='/api/catalog'?'items':'rows',q=(u.searchParams.get('q')||'').toLocaleLowerCase(),page=Number(u.searchParams.get('page')||1);

@@ -60,6 +60,23 @@ function showApp(){$('login').hidden=true;$('app').hidden=false;$('logout').hidd
 function drawNav(){$('tabs').querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',String(b.dataset.tab===view.tab||(b.dataset.tab==='crm'&&view.tab.startsWith('crm_')))))}
 function showLogin(){loadingPath=null;retryFailures=0;retryAt=0;freshnessData=null;freshnessFailed=false;freshnessPath=null;$('login').hidden=false;$('app').hidden=true;$('logout').hidden=true;$('content').replaceChildren();$('password').value='';$('hint').textContent='';$('more').hidden=true;$('prev').hidden=true;stopCamera()}
 // Data age is derived from the source snapshot, never from a browser fetch time.
+// Separate partial evidence for cards with empty article code; never upgrade v1/v2 global freshness.
+function blankSkuState(data,{now=Date.now(),online=true,offline=false,failed=false}={}){
+ if(data?.blank_sku_stock_status!=='partial')return 'none';
+ if(offline||!online||failed||data?.error)return 'stale';
+ const ms=Date.parse(data.blank_sku_stock_as_of||'');
+ return Number.isFinite(ms)&&ms<=now&&now-ms<=300000&&Number.isSafeInteger(data.blank_sku_stock_changes)&&data.blank_sku_stock_changes>0&&Number.isSafeInteger(data.blank_sku_stock_omitted)&&data.blank_sku_stock_omitted>=0?'fresh':'stale'
+}
+function blankSkuRowLabel(data,{now=Date.now(),online=true,offline=false,failed=false}={}){
+ return blankSkuState(data,{now,online,offline,failed})==='fresh'?'Остаток по уникальному штрихкоду, подтверждён':'Исторический остаток по штрихкоду; актуальность не подтверждена'
+}
+function pricePlanFresh(data,{now=Date.now(),online=true,offline=false,failed=false}={}){
+ const ms=Date.parse(data?.price_plan_as_of||'');
+ return data?.price_plan_status==='partial'&&data.price_plan_changes===4&&!offline&&online&&!failed&&!data.error&&Number.isFinite(ms)&&ms<=now&&now-ms<=300000
+}
+function pricePlanRowLabel(data,options){
+ return pricePlanFresh(data,options)?'Цена подтверждена по отдельному плану; штрихкод не менялся':'Цена по плану; свежесть не подтверждена'
+}
 function freshnessState(data,{tab='live',now=Date.now(),online=true,offline=false,failed=false}={}){
  const catalogOverlay=tab==='catalog'&&['overlay','partial_overlay'].includes(data?.stock_source);
  const stamp=(catalogOverlay?data?.stock_as_of:null)||data?.last_sync||data?.as_of||null,ms=Date.parse(stamp||'');
@@ -71,6 +88,7 @@ function freshnessState(data,{tab='live',now=Date.now(),online=true,offline=fals
  if(tab==='catalog'){
   if(!catalogOverlay)return result('stale','Оперативный остаток не подтверждён · показан полный снимок');
   if(data.stock_source==='partial_overlay')return result('stale',now-ms>7*60000?'Частичное обновление устарело':'Частично актуально · проверено изменений '+str(data.stock_changes)+', пропущено '+str(data.stock_omitted_total));
+  if(data.blank_sku_stock_status==='partial')return result('stale','Остатки без артикула подтверждены частично');
   return now-ms>7*60000?result('stale','Остатки не подтверждены за последние 7 минут'):result('fresh','Остатки по облаку Эвотор · изменения до 2 мин, при неизменности контроль до 6 мин')
  }
  if(tab!=='live')return now-ms>24*3600000?result('stale','Снимок старше 24 часов'):result('fresh','Снимок не старше 24 часов');
@@ -131,6 +149,15 @@ function render(data){
   else if(data.stock_source==='partial_overlay')root.append(node('p','Частично обновлено: '+str(data.stock_changes)+' изменений · '+fmt(data.stock_as_of)+' МСК. Пропущено '+str(data.stock_omitted_total)+' позиций, в том числе новых '+str(data.stock_omitted?.new)+' (появятся после полной синхронизации). Остальные остатки из полного снимка; цены и карточки не обновлены.','warn'));
   else root.append(node('p','Оперативный остаток недоступен. Показаны данные полного снимка.','warn'))
  }
+ if(isCat&&data.price_plan_status==='partial'){
+   if(pricePlanFresh(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}))root.append(node('p','Четыре цены по согласованному плану подтверждены: '+fmt(data.price_plan_as_of)+' МСК. Только цены; штрихкоды и остатки не изменялись.','warn'));
+   else root.append(node('p','Свежесть четырёх цен по отдельному плану не подтверждена.','warn'));
+ }
+ if(isCat&&data.blank_sku_stock_status==='partial'){
+   const bs=blankSkuState(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed});
+   if(bs==='fresh')root.append(node('p','Остатки без артикула: '+str(data.blank_sku_stock_changes)+' по уникальным штрихкодам на '+fmt(data.blank_sku_stock_as_of)+' МСК; исключено '+str(data.blank_sku_stock_omitted)+'. Только остатки, цены и штрихкоды не изменялись.','warn'));
+   else root.append(node('p','Остатки без артикула по штрихкодам устарели; свежесть не подтверждена.','warn'));
+ }
  if(isCat){
    if(data.metadata_status==='current'&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000)root.append(node('p','Цены и штрихкоды подтверждены: '+fmt(data.metadata_as_of)+' МСК.','ok'));
    else if(data.metadata_status==='partial'&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000)root.append(node('p','Цены и штрихкоды частично подтверждены: '+fmt(data.metadata_as_of)+' МСК; неподтверждённых '+str(data.metadata_omitted)+'.','warn'));
@@ -138,7 +165,7 @@ function render(data){
  }
  if(view.offline)root.append(node('p','Доступна только сохранённая страница.', 'warn'));
  if(isCat){
- selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'Источник цены и штрихкода':r.metadata_row_source==='overlay_verified'&&data.metadata_as_of&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000?'Эвотор, '+fmt(data.metadata_as_of)+' МСК':'Полный/устаревший снимок','В продаже':r.allow_to_sell?'Да':'Нет'})))
+ selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='blank_sku_overlay_verified'?blankSkuRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'Источник цены и штрихкода':r.price_row_source==='owner_price_plan_verified'?pricePlanRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.metadata_row_source==='overlay_verified'&&data.metadata_as_of&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000?'Эвотор, '+fmt(data.metadata_as_of)+' МСК':'Полный/устаревший снимок','В продаже':r.allow_to_sell?'Да':'Нет'})))
  }else{
  selected.forEach(r=>{const obj={};(data.headers||[]).forEach((h,i)=>obj[h]=str(r[i]));root.append(card([r[0],r[1],r[2]].filter(Boolean).join(' · '),obj))})
  }

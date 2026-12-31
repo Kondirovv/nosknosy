@@ -239,6 +239,114 @@ async function applyMetadataOverlay(base,shown,o,now,fullSync,hashFn) {
  }catch(e){return fallback('invalid')}
 }
 
+const blankSkuV3=(()=>{
+// Isolated v3 planner and merge. Requires authenticated pristine report.
+const txt=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&!/[\x00-\x1f\x7f]/.test(v);
+const minor=v=>{if(typeof v!=='number'||!Number.isFinite(v)||v<=0||v>10000000)return null;const p=Math.round(v*100);return Number.isSafeInteger(p)&&Math.abs(v*100-p)<1e-6?p:null};
+const bars=v=>Array.isArray(v)&&v.length<=10&&v.every(x=>txt(x,64))&&new Set(v).size===v.length?v:null;
+const ident=r=>[typeof r.code==='string'?r.code:null,typeof r.name==='string'?r.name:null,typeof r.measure_name==='string'?r.measure_name:null,r.allow_to_sell===true,minor(r.price),bars(r.barcodes)];
+const stockIdent=r=>['code','name','measure_name'].map(k=>r[k]==null?'':r[k]).concat(r.allow_to_sell===true);
+const qty=v=>typeof v==='number'&&Number.isFinite(v);
+function gtin(v){
+ if(typeof v!=='string'||!/^(?:[0-9]{8}|[0-9]{12}|[0-9]{13}|[0-9]{14})$/.test(v)||/^0+$/.test(v))return null;
+ let n=Number(v.slice(-1));for(let i=v.length-2,j=0;i>=0;i--,j++)n+=Number(v[i])*(j%2===0?3:1);
+ return n%10?null:v.padStart(14,'0');
+}
+const rawBars=v=>Array.isArray(v)&&v.length<=10&&v.every(x=>txt(x,64))?v:null;
+function owners(rows){
+ const m=new Map();
+ for(const r of rows){const bb=rawBars(r.barcodes);if(bb===null)throw Error('unknown barcode ownership');for(const b of bb){const g=gtin(b);if(g)m.set(g,(m.get(g)||0)+1)}}
+ return m;
+}
+function single(r){const bb=bars(r.barcodes);return bb&&bb.length===1&&gtin(bb[0])?bb[0]:null}
+async function planBlankSkuOverlay(base,o,now,reportedFull,hashFn){
+ const fail=reason=>({status:reason,changes:[]});
+ try{
+  if(!base||!Array.isArray(base.items)||!o||o.v!==3)return fail('unavailable');
+  if(o.status!=='partial')return fail(typeof o.status==='string'?o.status:'unavailable');
+  if(o.base!==base.as_of||o.count!==base.items.length||o.reports_full_sync!==reportedFull||!Number.isFinite(Date.parse(reportedFull)))return fail('epoch_mismatch');
+  const t=Date.parse(o.stock_as_of);if(!Number.isFinite(t)||t<Date.parse(reportedFull)||t>now||now-t>300000)return fail('stale');
+  if(!/^[a-f0-9]{64}$/.test(o.identity_sha256||'')||!/^[a-f0-9]{64}$/.test(o.metadata_sha256||'')||!/^[a-f0-9]{64}$/.test(o.barcode_namespace_sha256||'')||!Number.isSafeInteger(o.omitted)||o.omitted<0||o.omitted>base.items.length||!Array.isArray(o.changes)||!o.changes.length||o.changes.length>100||new TextEncoder().encode(JSON.stringify(o)).length>8192)return fail('invalid');
+  if(o.identity_sha256!==await hashFn(JSON.stringify(base.items.map(stockIdent)))||o.metadata_sha256!==await hashFn(JSON.stringify(base.items.map(ident)))||o.barcode_namespace_sha256!==await hashFn(JSON.stringify(base.items.map(r=>rawBars(r.barcodes)))))return fail('epoch_mismatch');
+  const counts=owners(base.items),byEan=new Map(),used=new Set(),updates=[];
+  base.items.forEach((r,index)=>{const e=single(r);if(e)byEan.set(e,index)});
+  for(const a of o.changes){
+   if(!Array.isArray(a)||a.length!==3||!gtin(a[0])||used.has(a[0])||!qty(a[1])||!qty(a[2])||a[1]===a[2]||counts.get(gtin(a[0]))!==1)return fail('incomplete');
+   const index=byEan.get(a[0]),r=base.items[index];if(!r||r.code!==''||r.allow_to_sell!==true||!txt(r.name,250)||!txt(r.measure_name,24)||minor(r.price)===null||r.quantity!==a[1])return fail('incomplete');
+   used.add(a[0]);updates.push({index,ean:a[0],previous:a[1],quantity:a[2]});
+  }return {status:'partial',stock_as_of:o.stock_as_of,omitted:o.omitted,changes:updates};
+ }catch(e){return fail('invalid')}
+}
+// Merge after v1/v2; never upgrade their global status or alter any coded row,
+// quantity-derived totals, metadata, codes, prices, or unrelated source flags.
+// Explicit marker requires UI integration before deployment (existing UI knows only v1).
+async function applyBlankSkuOverlay(base,shown,o,now,reportedFull,hashFn){
+ const plan=await planBlankSkuOverlay(base,o,now,reportedFull,hashFn);
+ const fail=reason=>({...shown,blank_sku_stock_status:reason,blank_sku_stock_as_of:null,blank_sku_stock_changes:0});
+ try{
+  if(plan.status!=='partial')return fail(plan.status);
+  if(!shown||!Array.isArray(shown.items))return fail('incomplete');
+  const counts=owners(shown.items),byEan=new Map(),updates=new Map();
+  shown.items.forEach((r,i)=>{const e=single(r);if(e)byEan.set(e,i)});
+  for(const u of plan.changes){
+   const i=byEan.get(u.ean),r=shown.items[i],b=base.items[u.index];
+   if(!r||counts.get(gtin(u.ean))!==1||updates.has(i)||JSON.stringify(ident(r))!==JSON.stringify(ident(b))||r.quantity!==u.previous)return fail('incomplete');
+   updates.set(i,u.quantity)
+  }
+  return {...shown,items:shown.items.map((r,i)=>updates.has(i)?{...r,quantity:updates.get(i),stock_row_source:'blank_sku_overlay_verified'}:r),blank_sku_stock_status:'partial',blank_sku_stock_as_of:plan.stock_as_of,blank_sku_stock_changes:updates.size,blank_sku_stock_omitted:plan.omitted};
+ }catch(e){return fail('invalid')}
+}
+
+
+
+return {applyBlankSkuOverlay,planBlankSkuOverlay};
+})();
+// The candidate v3 must share the exact pristine report and shadow watermark
+// with its authenticated legacy envelopes. No use on a standalone v3 payload.
+async function applyBlankSkuEnvelope(base,shown,blank,stock,meta,now,reportedFull,hashFn){
+ if(!blank)return shown;
+ const fallback=()=>({...shown,blank_sku_stock_status:'shadow_mismatch',blank_sku_stock_as_of:null,blank_sku_stock_changes:0});
+ try{
+  if(stock?.v!==1||!['current','partial','incomplete'].includes(stock.status)||meta?.v!==2||!['current','partial'].includes(meta.status)||!['base','count','reports_full_sync'].every(k=>stock[k]===meta[k]&&meta[k]===blank[k])||stock.identity_sha256!==blank.identity_sha256||meta.metadata_sha256!==blank.metadata_sha256||stock.stock_as_of!==meta.metadata_as_of||meta.metadata_as_of!==blank.stock_as_of)return fallback();
+  return await blankSkuV3.applyBlankSkuOverlay(base,shown,blank,now,reportedFull,hashFn)
+ }catch(e){return fallback()}
+}
+
+const ownerPricePlan=(()=>{
+// Isolated exact four-price plan; no barcode, stock, or legacy freshness changes.
+const PLAN_ID='owner-price-plan-20261231-4-normal-no-pack',BASE='2026-12-30T18:30:07.335029+00:00',FULL='2026-12-30T21:30:07.439425+03:00';
+const PLAN=[['58077',12000,22000,'2000001800010'],['70056290',29000,39000,'2000121400855'],['70056395',540000,700000,'2010090084529'],['70056396',250000,330000,'2010027517410']];
+const txt=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&!/[\x00-\x1f\x7f]/.test(v);
+const minor=v=>{if(typeof v!=='number'||!Number.isFinite(v)||v<=0||v>10000000)return null;const p=Math.round(v*100);return Number.isSafeInteger(p)&&Math.abs(v*100-p)<1e-6?p:null};
+const rawBars=v=>Array.isArray(v)&&v.length<=10&&v.every(x=>txt(x,64))?v:null;
+const bars=v=>rawBars(v)&&new Set(v).size===v.length?v:null;
+const ident=r=>[typeof r.code==='string'?r.code:null,typeof r.name==='string'?r.name:null,typeof r.measure_name==='string'?r.measure_name:null,r.allow_to_sell===true,minor(r.price),bars(r.barcodes)];
+const stockIdent=r=>['code','name','measure_name'].map(k=>r[k]==null?'':r[k]).concat(r.allow_to_sell===true);
+function gtin(v){if(typeof v!=='string'||!/^(?:[0-9]{8}|[0-9]{12}|[0-9]{13}|[0-9]{14})$/.test(v)||/^0+$/.test(v))return null;let n=Number(v.slice(-1));for(let i=v.length-2,j=0;i>=0;i--,j++)n+=Number(v[i])*(j%2===0?3:1);return n%10?null:v.padStart(14,'0')}
+function index(rows){const codes=new Map(),ean=new Map(),byCode=new Map();for(const r of rows){codes.set(r.code,(codes.get(r.code)||0)+1);byCode.set(r.code,r);const bb=rawBars(r.barcodes);if(bb===null)throw Error('unknown barcode namespace');for(const x of bb){const g=gtin(x);if(g)ean.set(g,(ean.get(g)||0)+1)}}return{codes,ean,byCode}}
+async function applyPricePlan(base,shown,o,stock,meta,now,full,hashFn){
+ if(!o)return shown;
+ const fail=reason=>({...shown,price_plan_status:reason,price_plan_as_of:null,price_plan_changes:0});
+ try{
+  if(!base||!Array.isArray(base.items)||!shown||!Array.isArray(shown.items)||o.v!==1||o.plan!==PLAN_ID||o.status!=='partial')return fail('invalid');
+  if(base.as_of!==BASE||o.base!==BASE||full!==FULL||o.reports_full_sync!==FULL||o.count!==base.items.length)return fail('epoch_mismatch');
+  if(stock?.v!==1||!['current','partial','incomplete'].includes(stock.status)||meta?.v!==2||!['current','partial'].includes(meta.status)||!['base','count','reports_full_sync'].every(k=>stock[k]===meta[k]&&meta[k]===o[k])||stock.identity_sha256!==o.identity_sha256||meta.metadata_sha256!==o.metadata_sha256||stock.stock_as_of!==meta.metadata_as_of||meta.metadata_as_of!==o.price_as_of)return fail('shadow_mismatch');
+  const ms=Date.parse(o.price_as_of);if(!Number.isFinite(ms)||ms<Date.parse('2026-12-31T09:32:58+00:00')||ms>now||now-ms>300000)return fail('stale');
+  if(JSON.stringify(o.changes)!==JSON.stringify(PLAN)||!['identity_sha256','metadata_sha256','barcode_namespace_sha256'].every(k=>/^[a-f0-9]{64}$/.test(o[k]||'')))return fail('plan_mismatch');
+  if(o.identity_sha256!==await hashFn(JSON.stringify(base.items.map(stockIdent)))||o.metadata_sha256!==await hashFn(JSON.stringify(base.items.map(ident)))||o.barcode_namespace_sha256!==await hashFn(JSON.stringify(base.items.map(r=>rawBars(r.barcodes)))))return fail('epoch_mismatch');
+  const old=index(base.items),display=index(shown.items),updates=new Map();
+  for(const [code,before,after,e] of PLAN){const g=gtin(e),r=old.byCode.get(code),v=display.byCode.get(code);
+   if(!r||!v||old.codes.get(code)!==1||display.codes.get(code)!==1||old.ean.get(g)!==1||display.ean.get(g)!==1||r.allow_to_sell!==true||v.allow_to_sell!==true||JSON.stringify(r.barcodes)!==JSON.stringify([e])||JSON.stringify(v.barcodes)!==JSON.stringify([e])||minor(r.price)!==before||minor(v.price)!==before||JSON.stringify(ident(r))!==JSON.stringify(ident(v)))return fail('identity_scope');
+   updates.set(code,after/100)
+  }
+  return {...shown,items:shown.items.map(r=>updates.has(r.code)?{...r,price:updates.get(r.code),price_row_source:'owner_price_plan_verified'}:r),price_plan_status:'partial',price_plan_as_of:o.price_as_of,price_plan_changes:updates.size}
+ }catch(e){return fail('invalid')}
+}
+
+
+
+return {applyPricePlan};
+})();
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
  if(u.origin!==location.origin||!route.startsWith('/api/'))throw Error('unsupported route');
@@ -274,14 +382,17 @@ async function cloudFetch(path,options={}){
  }else{
   const cached=remoteETags.get('reports');if(!reportBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',epoch);reportRead=Date.now()}
   if(route==='/api/catalog'){
-    let overlay=null,metadataOverlay=null;
+    let overlay=null,metadataOverlay=null,blankOverlay=null,pricePlanOverlay=null;
     try{
      const cachedLive=remoteETags.get('live');
      if(!liveBundle||!cachedLive||cachedLive.expires*1000<=Date.now()||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',epoch);liveRead=Date.now()}
-     overlay=liveBundle?.stock_overlay||null;metadataOverlay=liveBundle?.catalog_metadata_overlay||null
+     overlay=liveBundle?.stock_overlay||null;metadataOverlay=liveBundle?.catalog_metadata_overlay||null;blankOverlay=liveBundle?.blank_sku_stock_overlay||null;pricePlanOverlay=liveBundle?.catalog_price_plan_overlay||null
     }catch(e){if(e.status===401||e.status===403)throw e}
     data=await applyStockOverlay(reportBundle.catalog,overlay,Date.now(),reportBundle.stock_overlay_version===1?reportBundle.reports_full_sync:null)
-     data=await applyMetadataOverlay(reportBundle.catalog,data,metadataOverlay,Date.now(),reportBundle.reports_full_sync,async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))).map(x=>x.toString(16).padStart(2,'0')).join(''))
+     const hashFn=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))).map(x=>x.toString(16).padStart(2,'0')).join('');
+     data=await applyMetadataOverlay(reportBundle.catalog,data,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
+     if(blankOverlay&&reportBundle.stock_overlay_version===1)data=await applyBlankSkuEnvelope(reportBundle.catalog,data,blankOverlay,overlay,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
+     if(pricePlanOverlay&&reportBundle.stock_overlay_version===1)data=await ownerPricePlan.applyPricePlan(reportBundle.catalog,data,pricePlanOverlay,overlay,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
    }
   else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
   if(data){

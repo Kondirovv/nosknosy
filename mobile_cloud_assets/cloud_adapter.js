@@ -122,6 +122,36 @@ async function remoteUnlock(password,epoch){
   remoteShowFingerprint(fingerprint);return value.csrf
  }catch(e){if(typeof value?.csrf==='string')remoteAPI('/logout','POST',{},value.csrf).catch(()=>{});throw e}
 }
+async function remoteExpandPayload(value,kind){
+ // Legacy v2 JSON stays byte-for-byte compatible. Compression is only inside
+ // an already authenticated encrypted payload, never on owner credentials.
+ const marker='nexus_payload_encoding';
+ if(!value||typeof value!=='object'||Array.isArray(value)||!Object.prototype.hasOwnProperty.call(value,marker))return value;
+ const max=kind==='live'?399984:kind==='reports'?1999984:0;
+ if(Object.keys(value).length!==3||value[marker]!=='gzip-json-v1'||
+    !Number.isSafeInteger(value.plain_bytes)||value.plain_bytes<1||value.plain_bytes>max||
+    !Object.prototype.hasOwnProperty.call(value,'plain_bytes')||!Object.prototype.hasOwnProperty.call(value,'data'))throw Error('bad compact payload');
+ if(typeof DecompressionStream!=='function')throw Error('compact payload unavailable');
+ const packed=remoteBytes(value.data,max),limit=value.plain_bytes;
+ if(packed.length<18||packed.length>=limit||packed[0]!==31||packed[1]!==139){packed.fill(0);throw Error('bad compact payload')}
+ const clear=new Uint8Array(limit);let reader=null,used=0,finished=false;
+ try{
+  reader=new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  for(;;){
+   const {done,value:chunk}=await reader.read();
+   if(done){finished=true;break}
+   if(!(chunk instanceof Uint8Array)||chunk.byteLength>limit-used)throw Error('compact output exceeds bounds');
+   clear.set(chunk,used);used+=chunk.byteLength;chunk.fill(0);
+  }
+  if(used!==limit)throw Error('compact size mismatch');
+  const decoded=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(clear));
+  if(!decoded||typeof decoded!=='object'||Array.isArray(decoded)||Object.prototype.hasOwnProperty.call(decoded,marker))throw Error('bad compact logical payload');
+  return decoded;
+ }finally{
+  if(reader){if(!finished)try{await reader.cancel()}catch(e){};try{reader.releaseLock()}catch(e){}}
+  clear.fill(0);packed.fill(0);
+ }
+}
 async function remoteDecode(e,kind,priv,fingerprint){
  const now=Date.now();
  if(!priv||e.v!==2||e.kind!==kind||e.fingerprint!==fingerprint||!Number.isInteger(e.created)||!Number.isInteger(e.expires)||e.expires*1000<=now||e.created*1000>now+30000||e.expires<=e.created||e.expires-e.created>(kind==='live'?86400:172800))throw Error('bad envelope');
@@ -130,7 +160,7 @@ async function remoteDecode(e,kind,priv,fingerprint){
  if(aesRaw.length!==32){aesRaw.fill(0);throw Error('bad key')}
  let aes;try{aes=await crypto.subtle.importKey('raw',aesRaw,{name:'AES-GCM'},false,['decrypt'])}finally{aesRaw.fill(0)}
  const clear=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:nonce,additionalData:remoteUtf8('NexusMobileCloud-v2:'+kind+':'+e.created+':'+e.expires+':'+fingerprint)},aes,cipher));
- try{return JSON.parse(new TextDecoder().decode(clear))}finally{clear.fill(0)}
+ try{return await remoteExpandPayload(JSON.parse(new TextDecoder().decode(clear)),kind)}finally{clear.fill(0)}
 }
 async function remoteGet(kind,epoch){
  const prior=remoteETags.get(kind),headers={};if(prior)headers['If-None-Match']=prior.etag;

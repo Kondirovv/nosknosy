@@ -208,6 +208,37 @@ async function applyStockOverlay(catalog,overlay,now=Date.now(),reportedFull=nul
  }catch(e){return fallback('invalid')}
 }
 
+async function applyMetadataOverlay(base,shown,o,now,fullSync,hashFn) {
+ const fallback=reason=>({...shown,metadata_source:'full_snapshot',metadata_status:reason,metadata_as_of:null});
+ const txt=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&!/[\x00-\x1f\x7f]/.test(v);
+ const minor=v=>{if(typeof v!=='number'||!Number.isFinite(v)||v<=0||v>10000000)return null;const p=Math.round(v*100);return Number.isSafeInteger(p)&&Math.abs(v*100-p)<1e-6?p:null};
+ const bars=v=>Array.isArray(v)&&v.length<=10&&v.every(x=>txt(x,64))&&new Set(v).size===v.length?v:null;
+ const ident=r=>[typeof r.code==='string'?r.code:null,typeof r.name==='string'?r.name:null,typeof r.measure_name==='string'?r.measure_name:null,r.allow_to_sell===true,minor(r.price),bars(r.barcodes)];
+ try{
+ if(!base||!Array.isArray(base.items)||!shown||!Array.isArray(shown.items)||!o||o.v!==2)return fallback('unavailable');
+ if(o.status!=='current'&&o.status!=='partial')return fallback('unavailable');
+ const stamp=Date.parse(o.metadata_as_of),fs=Date.parse(fullSync),bt=Date.parse(base.as_of);
+ if(o.base!==base.as_of||o.count!==base.items.length||o.reports_full_sync!==fullSync||!Number.isFinite(fs)||!Number.isFinite(bt)||fs<bt||fs-bt>300000)return fallback('epoch_mismatch');
+ if(!Number.isFinite(stamp)||stamp>now||stamp<fs||now-stamp>300000)return fallback('stale');
+ if(!/^[a-f0-9]{64}$/.test(o.metadata_sha256)||!Array.isArray(o.changes)||o.changes.length>100||!Number.isSafeInteger(o.omitted)||o.omitted<0||o.omitted>base.items.length+100000||((o.status==='current')!==(o.omitted===0)))return fallback('invalid');
+ if(o.metadata_sha256!==await hashFn(JSON.stringify(base.items.map(ident))))return fallback('epoch_mismatch');
+ const counts=new Map(),byCode=new Map(),updates=new Map();
+ for(const r of base.items){counts.set(r.code,(counts.get(r.code)||0)+1);byCode.set(r.code,r)}
+ for(const rec of o.changes){
+   if(!Array.isArray(rec)||rec.length!==3||!txt(rec[0],25)||counts.get(rec[0])!==1||updates.has(rec[0])||!Number.isSafeInteger(rec[1])||rec[1]<=0||rec[1]>1000000000||bars(rec[2])===null)return fallback('incomplete');
+   const r=byCode.get(rec[0]);if(r.allow_to_sell!==true||!txt(r.name,250)||!txt(r.measure_name,24)||minor(r.price)===null||bars(r.barcodes)===null)return fallback('incomplete');
+   updates.set(rec[0],rec); 
+ }
+ if(o.status==='current'&&base.items.some(r=>r.allow_to_sell===true&&(!txt(r.code,25)||counts.get(r.code)!==1||!txt(r.name,250)||!txt(r.measure_name,24)||minor(r.price)===null||bars(r.barcodes)===null)))return fallback('incomplete');
+ const barcodeOwner=new Map();
+ for(const r of base.items){if(r.allow_to_sell!==true)continue;const list=updates.get(r.code)?.[2]??bars(r.barcodes);if(!list)continue;for(const b of list){if(!barcodeOwner.has(b))barcodeOwner.set(b,new Set());barcodeOwner.get(b).add(r.code)}}
+ if(o.status==='current'&&[...barcodeOwner.values()].some(s=>s.size!==1))return fallback('ambiguous_barcode');
+ for(const rec of updates.values()) if(rec[2].some(b=>barcodeOwner.get(b)?.size!==1))return fallback('ambiguous_barcode');
+ const items=shown.items.map(r=>{const rec=updates.get(r.code);if(rec)return {...r,price:rec[1]/100,barcodes:[...rec[2]],metadata_row_source:'overlay_verified'};return {...r,metadata_row_source:o.status==='current'?'overlay_verified':'full_snapshot'}});
+ return {...shown,items,metadata_source:o.status==='current'?'overlay':'partial_overlay',metadata_status:o.status,metadata_as_of:o.metadata_as_of,metadata_omitted:o.omitted}
+ }catch(e){return fallback('invalid')}
+}
+
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
  if(u.origin!==location.origin||!route.startsWith('/api/'))throw Error('unsupported route');
@@ -243,13 +274,14 @@ async function cloudFetch(path,options={}){
  }else{
   const cached=remoteETags.get('reports');if(!reportBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',epoch);reportRead=Date.now()}
   if(route==='/api/catalog'){
-    let overlay=null;
+    let overlay=null,metadataOverlay=null;
     try{
      const cachedLive=remoteETags.get('live');
      if(!liveBundle||!cachedLive||cachedLive.expires*1000<=Date.now()||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',epoch);liveRead=Date.now()}
-     overlay=liveBundle?.stock_overlay||null
+     overlay=liveBundle?.stock_overlay||null;metadataOverlay=liveBundle?.catalog_metadata_overlay||null
     }catch(e){if(e.status===401||e.status===403)throw e}
     data=await applyStockOverlay(reportBundle.catalog,overlay,Date.now(),reportBundle.stock_overlay_version===1?reportBundle.reports_full_sync:null)
+     data=await applyMetadataOverlay(reportBundle.catalog,data,metadataOverlay,Date.now(),reportBundle.reports_full_sync,async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))).map(x=>x.toString(16).padStart(2,'0')).join(''))
    }
   else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
   if(data){

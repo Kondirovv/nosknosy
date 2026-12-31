@@ -103,7 +103,7 @@ function retryVisible(){if(document.visibilityState!=='visible'||!view.authentic
 async function load(force=false){
  const path=endpoint();if(loadingPath===path)return;loadingPath=null;const epoch=view.epoch,seq=++fetchSeq,existing=findCache(path);
  if(path!==freshnessPath){freshnessPath=path;freshnessData=existing?.data||null;freshnessFailed=false;retryFailures=0;retryAt=0;paintFreshness()}
- if(view.offline||!navigator.onLine){if(existing){render(existing.data);fresh(existing.data,existing,true)}else{$('content').textContent='Этот раздел не был сохранён офлайн.';fresh(null,null,true);status('Нет связи или сохранённого раздела.',true)}return}
+ if(view.offline||!navigator.onLine){if(existing){freshnessFailed=true;render(existing.data);fresh(existing.data,existing,true)}else{$('content').textContent='Этот раздел не был сохранён офлайн.';fresh(null,null,true);status('Нет связи или сохранённого раздела.',true)}return}
  if(!view.authenticated)return;
  if(existing&&!force&&view.tab!=='live'&&Date.now()-existing.at<120000&&!freshnessFailed){render(existing.data);fresh(existing.data,existing);return}
  loadingPath=path;
@@ -116,7 +116,7 @@ async function load(force=false){
  if(r.status!==304){if(!r.ok)throw Object.assign(new Error('request'),{status:r.status});entry={data:await r.json(),at:Date.now(),etag:r.headers.get('ETag')}}
  if(epoch!==view.epoch||seq!==fetchSeq||!entry)return;
  if(cache.size>=100&&!cache.has(path))cache.delete(cache.keys().next().value);cache.set(path,entry);view.current=entry;retryFailures=0;retryAt=0;render(entry.data);fresh(entry.data,entry);if(view.tab==='live')loadAlerts(epoch,seq)
- }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;retryFailures=Math.min(5,retryFailures+1);retryAt=Date.now()+Math.min(300000,30000*2**(retryFailures-1));if(existing){render(existing.data);fresh(existing.data,existing,true)}else{fresh(null,null,true);if(crmTabs.includes(view.tab)){crmPending()}else $('content').textContent=err.status===503?'Снимок недоступен. Возможно, данные с компьютера магазина ещё не поступили в облако или истекли.':'Не удалось загрузить раздел.';status('Повторим автоматически; данные пока не подтверждены.',true)}}finally{if(seq===fetchSeq)loadingPath=null}
+ }catch(err){if(epoch!==view.epoch||seq!==fetchSeq)return;retryFailures=Math.min(5,retryFailures+1);retryAt=Date.now()+Math.min(300000,30000*2**(retryFailures-1));if(existing){freshnessFailed=true;render(existing.data);fresh(existing.data,existing,true)}else{fresh(null,null,true);if(crmTabs.includes(view.tab)){crmPending()}else $('content').textContent=err.status===503?'Снимок недоступен. Возможно, данные с компьютера магазина ещё не поступили в облако или истекли.':'Не удалось загрузить раздел.';status('Повторим автоматически; данные пока не подтверждены.',true)}}finally{if(seq===fetchSeq)loadingPath=null}
 }
 function render(data){
  const root=$('content');root.replaceChildren();$('more').hidden=true;$('prev').hidden=true;
@@ -131,9 +131,14 @@ function render(data){
   else if(data.stock_source==='partial_overlay')root.append(node('p','Частично обновлено: '+str(data.stock_changes)+' изменений · '+fmt(data.stock_as_of)+' МСК. Пропущено '+str(data.stock_omitted_total)+' позиций, в том числе новых '+str(data.stock_omitted?.new)+' (появятся после полной синхронизации). Остальные остатки из полного снимка; цены и карточки не обновлены.','warn'));
   else root.append(node('p','Оперативный остаток недоступен. Показаны данные полного снимка.','warn'))
  }
+ if(isCat){
+   if(data.metadata_status==='current'&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000)root.append(node('p','Цены и штрихкоды подтверждены: '+fmt(data.metadata_as_of)+' МСК.','ok'));
+   else if(data.metadata_status==='partial'&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000)root.append(node('p','Цены и штрихкоды частично подтверждены: '+fmt(data.metadata_as_of)+' МСК; неподтверждённых '+str(data.metadata_omitted)+'.','warn'));
+   else root.append(node('p','Актуальность цен и штрихкодов не подтверждена; смотрите дату полного снимка.','warn'));
+ }
  if(view.offline)root.append(node('p','Доступна только сохранённая страница.', 'warn'));
  if(isCat){
- selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'В продаже':r.allow_to_sell?'Да':'Нет'})))
+ selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'Источник цены и штрихкода':r.metadata_row_source==='overlay_verified'&&data.metadata_as_of&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000?'Эвотор, '+fmt(data.metadata_as_of)+' МСК':'Полный/устаревший снимок','В продаже':r.allow_to_sell?'Да':'Нет'})))
  }else{
  selected.forEach(r=>{const obj={};(data.headers||[]).forEach((h,i)=>obj[h]=str(r[i]));root.append(card([r[0],r[1],r[2]].filter(Boolean).join(' · '),obj))})
  }

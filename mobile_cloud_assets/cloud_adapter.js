@@ -347,6 +347,39 @@ async function applyPricePlan(base,shown,o,stock,meta,now,full,hashFn){
 
 return {applyPricePlan};
 })();
+const wanpyPlan=(()=>{
+// Isolated exact five Wanpy blank-code price and stock rows; no global freshness changes.
+const PLAN_ID='owner-wanpy-plan-20261231-5-blank',BASE='2026-12-30T18:30:07.335029+00:00',FULL='2026-12-30T21:30:07.439425+03:00';
+const PLAN=['6927749871200','6927749874027','6927749874065','6927749874096','6927749874119'];
+const txt=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&!/[\x00-\x1f\x7f]/.test(v);
+const minor=v=>{if(typeof v!=='number'||!Number.isFinite(v)||v<=0||v>10000000)return null;const p=Math.round(v*100);return Number.isSafeInteger(p)&&Math.abs(v*100-p)<1e-6?p:null};
+const rawBars=v=>Array.isArray(v)&&v.length<=10&&v.every(x=>txt(x,64))?v:null;
+const bars=v=>rawBars(v)&&new Set(v).size===v.length?v:null;
+const ident=r=>[typeof r.code==='string'?r.code:null,typeof r.name==='string'?r.name:null,typeof r.measure_name==='string'?r.measure_name:null,r.allow_to_sell===true,minor(r.price),bars(r.barcodes)];
+const stockIdent=r=>['code','name','measure_name'].map(k=>r[k]==null?'':r[k]).concat(r.allow_to_sell===true);
+function gtin(v){if(typeof v!=='string'||!/^(?:[0-9]{8}|[0-9]{12}|[0-9]{13}|[0-9]{14})$/.test(v)||/^0+$/.test(v))return null;let n=Number(v.slice(-1));for(let i=v.length-2,j=0;i>=0;i--,j++)n+=Number(v[i])*(j%2===0?3:1);return n%10?null:v.padStart(14,'0')}
+function index(rows){const ean=new Map(),byEan=new Map();for(let i=0;i<rows.length;i++){const r=rows[i],bb=rawBars(r.barcodes);if(bb===null)throw Error('unknown barcode namespace');for(const x of bb){const g=gtin(x);if(g)ean.set(g,(ean.get(g)||0)+1)}if(bb.length===1)byEan.set(bb[0],{r,i})}return{ean,byEan}}
+function unitqty(n){return Number.isSafeInteger(n)&&n>=0&&n<=1000000}
+async function applyWanpyPlan(base,shown,o,stock,meta,now,full,hashFn){
+ if(!o)return shown;
+ const fail=reason=>({...shown,wanpy_plan_status:reason,wanpy_plan_as_of:null,wanpy_plan_changes:0});
+ try{
+  if(!base||!Array.isArray(base.items)||!shown||!Array.isArray(shown.items)||o.v!==1||o.plan!==PLAN_ID||o.status!=='partial')return fail('invalid');
+  if(base.as_of!==BASE||o.base!==BASE||full!==FULL||o.reports_full_sync!==FULL||o.count!==base.items.length)return fail('epoch_mismatch');
+  if(stock?.v!==1||!['current','partial','incomplete'].includes(stock.status)||meta?.v!==2||!['current','partial'].includes(meta.status)||!['base','count','reports_full_sync'].every(k=>stock[k]===meta[k]&&meta[k]===o[k])||stock.identity_sha256!==o.identity_sha256||meta.metadata_sha256!==o.metadata_sha256||stock.stock_as_of!==meta.metadata_as_of||meta.metadata_as_of!==o.price_as_of)return fail('shadow_mismatch');
+  const ms=Date.parse(o.price_as_of);if(!Number.isFinite(ms)||ms<Date.parse('2026-12-31T10:00:41+00:00')||ms>now||now-ms>300000)return fail('stale');
+  if((!Array.isArray(o.changes)||o.changes.length!==5||o.changes.some((c,i)=>!Array.isArray(c)||c.length!==5||c[0]!==PLAN[i]||c[1]!==25000||c[2]!==30000||!unitqty(c[3])||!unitqty(c[4])))||!['identity_sha256','metadata_sha256','barcode_namespace_sha256'].every(k=>/^[a-f0-9]{64}$/.test(o[k]||'')))return fail('plan_mismatch');
+  if(o.identity_sha256!==await hashFn(JSON.stringify(base.items.map(stockIdent)))||o.metadata_sha256!==await hashFn(JSON.stringify(base.items.map(ident)))||o.barcode_namespace_sha256!==await hashFn(JSON.stringify(base.items.map(r=>rawBars(r.barcodes)))))return fail('epoch_mismatch');
+  const old=index(base.items),display=index(shown.items),updates=new Map();
+  for(const [e,before,after,oldqty,newqty] of o.changes){const g=gtin(e),oldRow=old.byEan.get(e),shownRow=display.byEan.get(e),r=oldRow?.r,v=shownRow?.r;
+   if(!r||!v||old.ean.get(g)!==1||display.ean.get(g)!==1||r.code!==''||v.code!==''||r.measure_name!=='шт'||v.measure_name!==r.measure_name||r.allow_to_sell!==true||v.allow_to_sell!==true||JSON.stringify(r.barcodes)!==JSON.stringify([e])||JSON.stringify(v.barcodes)!==JSON.stringify([e])||minor(r.price)!==before||minor(v.price)!==before||r.quantity!==oldqty||v.quantity!==oldqty||JSON.stringify(ident(r))!==JSON.stringify(ident(v)))return fail('identity_scope');
+   updates.set(shownRow.i,{price:after/100,quantity:newqty,price_row_source:'wanpy_plan_verified',stock_row_source:'wanpy_plan_verified'});
+  }
+  return {...shown,items:shown.items.map((r,i)=>updates.has(i)?{...r,...updates.get(i)}:r),wanpy_plan_status:'partial',wanpy_plan_as_of:o.price_as_of,wanpy_plan_changes:updates.size}
+ }catch(e){return fail('invalid')}
+}
+return {applyWanpyPlan};
+})();
 async function cloudFetch(path,options={}){
  const u=new URL(path,location.origin),route=u.pathname,method=options.method||'GET';
  if(u.origin!==location.origin||!route.startsWith('/api/'))throw Error('unsupported route');
@@ -382,17 +415,18 @@ async function cloudFetch(path,options={}){
  }else{
   const cached=remoteETags.get('reports');if(!reportBundle||!cached||cached.expires*1000<=Date.now()||Date.now()-reportRead>120000){reportBundle=await remoteGet('reports',epoch);reportRead=Date.now()}
   if(route==='/api/catalog'){
-    let overlay=null,metadataOverlay=null,blankOverlay=null,pricePlanOverlay=null;
+    let overlay=null,metadataOverlay=null,blankOverlay=null,pricePlanOverlay=null,wanpyPlanOverlay=null;
     try{
      const cachedLive=remoteETags.get('live');
      if(!liveBundle||!cachedLive||cachedLive.expires*1000<=Date.now()||Date.now()-liveRead>110000){liveBundle=await remoteGet('live',epoch);liveRead=Date.now()}
-     overlay=liveBundle?.stock_overlay||null;metadataOverlay=liveBundle?.catalog_metadata_overlay||null;blankOverlay=liveBundle?.blank_sku_stock_overlay||null;pricePlanOverlay=liveBundle?.catalog_price_plan_overlay||null
+     overlay=liveBundle?.stock_overlay||null;metadataOverlay=liveBundle?.catalog_metadata_overlay||null;blankOverlay=liveBundle?.blank_sku_stock_overlay||null;pricePlanOverlay=liveBundle?.catalog_price_plan_overlay||null;wanpyPlanOverlay=liveBundle?.catalog_wanpy_plan_overlay||null
     }catch(e){if(e.status===401||e.status===403)throw e}
     data=await applyStockOverlay(reportBundle.catalog,overlay,Date.now(),reportBundle.stock_overlay_version===1?reportBundle.reports_full_sync:null)
      const hashFn=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))).map(x=>x.toString(16).padStart(2,'0')).join('');
      data=await applyMetadataOverlay(reportBundle.catalog,data,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
      if(blankOverlay&&reportBundle.stock_overlay_version===1)data=await applyBlankSkuEnvelope(reportBundle.catalog,data,blankOverlay,overlay,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
      if(pricePlanOverlay&&reportBundle.stock_overlay_version===1)data=await ownerPricePlan.applyPricePlan(reportBundle.catalog,data,pricePlanOverlay,overlay,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
+     if(wanpyPlanOverlay&&reportBundle.stock_overlay_version===1)data=await wanpyPlan.applyWanpyPlan(reportBundle.catalog,data,wanpyPlanOverlay,overlay,metadataOverlay,Date.now(),reportBundle.reports_full_sync,hashFn)
    }
   else if(route.startsWith('/api/report/'))data=reportBundle.reports[route.slice('/api/report/'.length)];
   if(data){

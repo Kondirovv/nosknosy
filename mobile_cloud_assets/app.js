@@ -98,6 +98,13 @@ function freshnessState(data,{tab='live',now=Date.now(),online=true,offline=fals
  if(ms<expected-5*60000)return result('stale','Нет снимка к концу рабочего дня');
  return result('closed','Вне графика обновления 10:00–21:00 МСК');
 }
+function wanpyPlanFresh(data,{now=Date.now(),online=true,offline=false,failed=false}={}){
+ const ms=Date.parse(data?.wanpy_plan_as_of||'');
+ return data?.wanpy_plan_status==='partial'&&data.wanpy_plan_changes===5&&!offline&&online&&!failed&&!data.error&&Number.isFinite(ms)&&ms<=now&&now-ms<=300000
+}
+function wanpyPlanRowLabel(data,options){
+ return wanpyPlanFresh(data,options)?'Wanpy:  цена и остаток подтверждены по штрихкоду':'Wanpy: актуальность не подтверждена'
+}
 let freshnessData=null,freshnessFailed=false,freshnessPath=null;
 function paintFreshness(){
  const el=$('freshness');if(!el)return;
@@ -149,6 +156,9 @@ function render(data){
   else if(data.stock_source==='partial_overlay')root.append(node('p','Частично обновлено: '+str(data.stock_changes)+' изменений · '+fmt(data.stock_as_of)+' МСК. Пропущено '+str(data.stock_omitted_total)+' позиций, в том числе новых '+str(data.stock_omitted?.new)+' (появятся после полной синхронизации). Остальные остатки из полного снимка; цены и карточки не обновлены.','warn'));
   else root.append(node('p','Оперативный остаток недоступен. Показаны данные полного снимка.','warn'))
  }
+ if(isCat&&data.wanpy_plan_status==='partial'){
+   root.append(node('p',wanpyPlanFresh(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed})?'Wanpy: подтверждены цены и остатки 5 отдельных товаров на '+fmt(data.wanpy_plan_as_of)+' МСК. Остальные позиции без повышения статуса.':'Wanpy: свежесть отдельного плана не подтверждена.','warn'));
+ }
  if(isCat&&data.price_plan_status==='partial'){
    if(pricePlanFresh(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}))root.append(node('p','Четыре цены по согласованному плану подтверждены: '+fmt(data.price_plan_as_of)+' МСК. Только цены; штрихкоды и остатки не изменялись.','warn'));
    else root.append(node('p','Свежесть четырёх цен по отдельному плану не подтверждена.','warn'));
@@ -165,7 +175,7 @@ function render(data){
  }
  if(view.offline)root.append(node('p','Доступна только сохранённая страница.', 'warn'));
  if(isCat){
- selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='blank_sku_overlay_verified'?blankSkuRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'Источник цены и штрихкода':r.price_row_source==='owner_price_plan_verified'?pricePlanRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.metadata_row_source==='overlay_verified'&&data.metadata_as_of&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000?'Эвотор, '+fmt(data.metadata_as_of)+' МСК':'Полный/устаревший снимок','В продаже':r.allow_to_sell?'Да':'Нет'})))
+ selected.forEach(r=>root.append(card(str(r.name)+' · '+rub(r.price),{'Код':str(r.code),'Остаток':num(r.quantity)+' '+str(r.measure_name),'Источник остатка':r.stock_row_source==='wanpy_plan_verified'?wanpyPlanRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.stock_row_source==='blank_sku_overlay_verified'?blankSkuRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.stock_row_source==='overlay_verified'?'Эвотор, обновлено':'Полный снимок','Закупка':rub(r.cost_price),'Розничная цена':rub(r.price),'Штрихкоды':str(r.barcodes),'Источник цены и штрихкода':r.price_row_source==='wanpy_plan_verified'?wanpyPlanRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.price_row_source==='owner_price_plan_verified'?pricePlanRowLabel(data,{online:navigator.onLine,offline:view.offline,failed:freshnessFailed}):r.metadata_row_source==='overlay_verified'&&data.metadata_as_of&&!view.offline&&!freshnessFailed&&navigator.onLine&&Date.now()-Date.parse(data.metadata_as_of)<=300000?'Эвотор, '+fmt(data.metadata_as_of)+' МСК':'Полный/устаревший снимок','В продаже':r.allow_to_sell?'Да':'Нет'})))
  }else{
  selected.forEach(r=>{const obj={};(data.headers||[]).forEach((h,i)=>obj[h]=str(r[i]));root.append(card([r[0],r[1],r[2]].filter(Boolean).join(' · '),obj))})
  }
